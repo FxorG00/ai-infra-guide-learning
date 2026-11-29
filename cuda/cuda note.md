@@ -3228,3 +3228,653 @@ Verification: PASSED
 
 ## float4 加载
 
+![img](cuda%20note.assets/89a4794ca2f986fb5f5fab7d36940c52_720.jpg)
+
+```cpp
+__global__ void gemm_v5(const float* A,const float* B,float* C,int M,int N,int K) {
+    __shared__ float A_tile[BM][BK],B_tile[BK][BN];
+    int tid=threadIdx.x;
+    int row_offset=BM*blockIdx.y;
+    int col_offset=BN*blockIdx.x;
+    float C_result[8][8]={0};
+    int row,col,real_row,real_col;
+    float A_frag[8],B_frag[8];
+    int lane_id=tid%32,warp_id=tid/32;
+    int warp_row_offset=(int)(warp_id/2)*32,warp_col_offset=(int)(warp_id%2)*64;
+    for(int k_offset=0;k_offset<K;k_offset+=BK) {
+        row=tid/2; col=(tid%2)*4;
+        real_row=row+row_offset; real_col=col+k_offset;
+        const float4* data=reinterpret_cast<const float4*>(A+real_row*K+real_col);
+        A_tile[row][col]=data->x;
+        A_tile[row][col+1]=data->y;
+        A_tile[row][col+2]=data->z;
+        A_tile[row][col+3]=data->w;
+
+        row=tid/32; col=(tid%32)*4;
+        real_row=row+k_offset; real_col=col+col_offset;
+        data=reinterpret_cast<const float4*>(B+real_row*N+real_col);
+        B_tile[row][col]=data->x;
+        B_tile[row][col+1]=data->y;
+        B_tile[row][col+2]=data->z;
+        B_tile[row][col+3]=data->w;
+
+        __syncthreads();
+        // 等待这个 block 的所有 thread 都加载完
+
+        // printf("tid: %d, row: %d, col: %d\n",tid,row,col);
+        row=lane_id/8; col=lane_id%8;
+        #pragma unroll
+        for(int k=0;k<BK;k++) {
+            #pragma unroll
+            for(int warp_row_step=0;warp_row_step<32;warp_row_step+=4) {
+                // row: 0~3
+                // warp_row_step 最大是 28
+                // 反正不会越界就对了，因为只是对应到 tile 上
+                // 存到第几个行上
+                A_frag[warp_row_step/4]=A_tile[row+warp_row_step+warp_row_offset][k];
+            }
+            #pragma unroll
+            for(int warp_col_step=0;warp_col_step<64;warp_col_step+=8) {
+                B_frag[warp_col_step/8]=B_tile[k][col+warp_col_step+warp_col_offset];
+            }
+            #pragma unroll
+            for(int warp_row_step=0;warp_row_step<32;warp_row_step+=4) {
+                #pragma unroll
+                for(int warp_col_step=0;warp_col_step<64;warp_col_step+=8) {
+                    // 先算在块内的 C 的哪个位置
+                    // 行: row+warp_row_step+warp_row_offset
+                    // 列: col+warp_col_step+warp_col_offset
+                    // 然后转成 real 再加 row_offset,col_offset
+                    // 存到 C_result 的[这是这个 thread 的第几个行][这个 thread 的第几个列]
+                    real_row=row+warp_row_step+warp_row_offset+row_offset;
+                    real_col=col+warp_col_step+warp_col_offset+col_offset;
+                    if(real_row<M&&real_col<N) {
+                        C_result[warp_row_step/4][warp_col_step/8]+=A_frag[warp_row_step/4]*B_frag[warp_col_step/8];
+                    }
+                }
+            }
+
+        }
+        __syncthreads();
+    }
+    // 把 C 的结果从 register 加载回 global memory
+    row=lane_id/8; col=lane_id%8;
+    #pragma unroll
+    for(int warp_row_step=0;warp_row_step<32;warp_row_step+=4) {
+        #pragma unroll
+        for(int warp_col_step=0;warp_col_step<64;warp_col_step+=8) {
+            // 先算在块内的 C 的哪个位置
+            // 行: row+warp_row_step+warp_row_offset
+            // 列: col+warp_col_step+warp_col_offset
+            // 然后转成 real 再加 row_offset,col_offset
+            real_row=row+warp_row_step+warp_row_offset+row_offset;
+            real_col=col+warp_col_step+warp_col_offset+col_offset;
+            if(real_row<M&&real_col<N) {
+                C[real_row*N+real_col]=C_result[warp_row_step/4][warp_col_step/8];
+            }
+        }
+    }
+}
+```
+
+## V6 更改每个 lane 的管辖行，列范围，使得连续，便于后面向量化加载
+
+![img](cuda%20note.assets/2bb1996b5e554e3154678e8898657601_720.jpg)
+
+### code
+
+```cpp
+__global__ void gemm_v6(const float* A,const float* B,float* C,int M,int N,int K) {
+    __shared__ float A_tile[BM][BK],B_tile[BK][BN];
+    int tid=threadIdx.x;
+    int row_offset=BM*blockIdx.y;
+    int col_offset=BN*blockIdx.x;
+    float C_result[8][8]={0};
+    int row,col,real_row,real_col;
+    float A_frag[8],B_frag[8];
+    int lane_id=tid%32,warp_id=tid/32;
+    int warp_row_offset=(int)(warp_id/2)*32,warp_col_offset=(int)(warp_id%2)*64;
+    for(int k_offset=0;k_offset<K;k_offset+=BK) {
+        row=tid/2; col=(tid%2)*4;
+        real_row=row+row_offset; real_col=col+k_offset;
+        const float4* data=reinterpret_cast<const float4*>(A+real_row*K+real_col);
+        A_tile[row][col]=data->x;
+        A_tile[row][col+1]=data->y;
+        A_tile[row][col+2]=data->z;
+        A_tile[row][col+3]=data->w;
+
+        row=tid/32; col=(tid%32)*4;
+        real_row=row+k_offset; real_col=col+col_offset;
+        data=reinterpret_cast<const float4*>(B+real_row*N+real_col);
+        B_tile[row][col]=data->x;
+        B_tile[row][col+1]=data->y;
+        B_tile[row][col+2]=data->z;
+        B_tile[row][col+3]=data->w;
+
+        __syncthreads();
+        // 等待这个 block 的所有 thread 都加载完
+
+        // printf("tid: %d, row: %d, col: %d\n",tid,row,col);
+        row=(lane_id/8)*8; col=(lane_id%8)*8;
+        // 这个 thread 负责 C 的 [row,row+8) [col,col+8) 
+        #pragma unroll
+        for(int k=0;k<BK;k++) {
+            #pragma unroll
+            for(int warp_row_step=0;warp_row_step<8;warp_row_step++) {
+                A_frag[warp_row_step]=A_tile[row+warp_row_step+warp_row_offset][k];
+            }
+            #pragma unroll
+            for(int warp_col_step=0;warp_col_step<8;warp_col_step++) {
+                B_frag[warp_col_step]=B_tile[k][col+warp_col_step+warp_col_offset];
+            }
+            #pragma unroll
+            for(int warp_row_step=0;warp_row_step<8;warp_row_step++) {
+                #pragma unroll
+                for(int warp_col_step=0;warp_col_step<8;warp_col_step++) {
+                    // 先算在块内的 C 的哪个位置
+                    // 行: row+warp_row_step+warp_row_offset
+                    // 列: col+warp_col_step+warp_col_offset
+                    // 然后转成 real 再加 row_offset,col_offset
+                    // 存到 C_result 的[这是这个 thread 的第几个行][这个 thread 的第几个列]
+                    real_row=row+warp_row_step+warp_row_offset+row_offset;
+                    real_col=col+warp_col_step+warp_col_offset+col_offset;
+                    if(real_row<M&&real_col<N) {
+                        C_result[warp_row_step][warp_col_step]+=A_frag[warp_row_step]*B_frag[warp_col_step];
+                    }
+                }
+            }
+
+        }
+        __syncthreads();
+    }
+    // 把 C 的结果从 register 加载回 global memory
+    row=(lane_id/8)*8; col=(lane_id%8)*8;
+    for(int warp_row_step=0;warp_row_step<8;warp_row_step++) {
+        #pragma unroll
+        for(int warp_col_step=0;warp_col_step<8;warp_col_step++) {
+            // 先算在块内的 C 的哪个位置
+            // 行: row+warp_row_step+warp_row_offset
+            // 列: col+warp_col_step+warp_col_offset
+            // 然后转成 real 再加 row_offset,col_offset
+            // 存到 C_result 的[这是这个 thread 的第几个行][这个 thread 的第几个列]
+            real_row=row+warp_row_step+warp_row_offset+row_offset;
+            real_col=col+warp_col_step+warp_col_offset+col_offset;
+            if(real_row<M&&real_col<N) {
+                C[real_row*N+real_col]=C_result[warp_row_step][warp_col_step];
+            }
+        }
+    }
+}
+
+```
+
+```text
+GPU: NVIDIA GeForce RTX 4060 Laptop GPU
+M = 2048, N = 2048, K = 2048
+SM count: 24
+GPU clock: 1890.00 MHz
+Average time: 5.2939 ms
+Performance: 3.2452 TFLOPS
+Peak FP32: 11.6122 TFLOPS
+FP32 utilization: 27.95%
+Max checked error: 0.00008484
+Verification mode: SAMPLED
+Verification: PASSED
+```
+
+## V7，向量化加载，shared_memory->register
+
+### 目的：想要 float4 取得 A_frag,B_frag，但是 A_frag 取的 A_tile 并不连续
+
+### 二维数组取地址别乱取！不然爆炸了！
+
+我看了你的 `gemm_v7`，问题确实出在 `reinterpret_cast` 之前的**指针运算**上。
+
+#### **1. 你的二维数组指针偏移错了**
+
+你写的是：
+
+```
+data = reinterpret_cast<float4*>(
+    A_tile_transposed + k * BM + row + warp_row_offset
+);
+```
+
+但是你的数组定义是：
+
+```
+__shared__ float A_tile_transposed[BK][BM];
+```
+
+`A_tile_transposed` 是二维数组，退化后的指针类型是：
+
+```
+float (*)[BM]
+```
+
+而不是 `float*`。
+
+所以：
+
+```
+A_tile_transposed + 1
+```
+
+实际上跳过的是 **BM 个 float，而不是 1 个 float**。
+
+你又手动乘了一次 `BM`，导致地址严重越界。
+
+#### **2. 正确写法 直接取址符**
+
+直接使用二维索引取地址：
+
+```cpp
+float4 data4 = *reinterpret_cast<const float4*>(
+    &A_tile_transposed[k][row + warp_row_offset]
+);
+
+A_frag[0] = data4.x;
+A_frag[1] = data4.y;
+A_frag[2] = data4.z;
+A_frag[3] = data4.w;
+```
+
+这样就不会出现指针偏移单位的问题。
+
+#### **3. 注意 float4 的内存对齐**
+
+`float4` 要求地址满足 **16 Bytes 对齐**，所以建议显式声明：
+
+```
+__shared__ __align__(16)
+float A_tile_transposed[BK][BM];
+```
+
+你的 `row + warp_row_offset` 是 8 的倍数，`BM` 又是 128，因此在数组首地址对齐的情况下，访问地址也满足对齐要求。
+
+**总结：**`reinterpret_cast`**&#x20;本身没有写错，错的是你传给它的地址。** 类型转换之前，指针运算就已经发生了。
+
+另外，你目前的 Global Memory `float4` 加载没有做边界判断，对于现在的 2048 矩阵没问题，但换成不规则尺寸就可能越界。
+
+以上是静态代码检查结果，尚未实际运行验证。
+
+### pointer 的顺时针读法
+
+对，你理解得完全正确。你记得的那个规则叫 **Clockwise/Spiral Rule（顺时针／螺旋阅读法）**。
+
+```
+float (*p)[BM];
+```
+
+从变量名 `p` 开始读：
+
+1. `p`：变量 p is
+2. `*`：a pointer to（一个指向……的指针）
+3. `[BM]`：an array of BM（长度为 BM 的数组）
+4. `float`：floats（元素类型为 float）
+
+连起来就是：
+
+> p is a pointer to an array of BM floats.
+
+对比下面几个类型：
+
+| 声明               | 含义                  |
+| ---------------- | ------------------- |
+| `float *p`       | 指向 float 的指针        |
+| `float p[BM]`    | 包含 BM 个 float 的数组   |
+| `float (*p)[BM]` | 指向整个 float 数组的指针    |
+| `float *p[BM]`   | 包含 BM 个 float 指针的数组 |
+
+注意最后两个，**括号改变了结合顺序**。
+
+回到你的 CUDA 代码：
+
+```
+float A_tile_transposed[BK][BM];
+```
+
+它退化后的指针类型就是：
+
+```
+float (*)[BM]
+```
+
+因此：
+
+```
+A_tile_transposed + 1
+```
+
+跳过的不是一个 float，而是整个长度为 BM 的数组，也就是**一整行**。
+
+### code
+
+```cpp
+__global__ void gemm_v7(const float* A,const float* B,float* C,int M,int N,int K) {
+    __shared__ __align__(16) float A_tile_transposed[BK][BM],B_tile[BK][BN];
+    int tid=threadIdx.x;
+    int row_offset=BM*blockIdx.y;
+    int col_offset=BN*blockIdx.x;
+    float C_result[8][8]={0};
+    int row,col,real_row,real_col;
+    float A_frag[8],B_frag[8];
+    int lane_id=tid%32,warp_id=tid/32;
+    int warp_row_offset=(int)(warp_id/2)*32,warp_col_offset=(int)(warp_id%2)*64;
+    for(int k_offset=0;k_offset<K;k_offset+=BK) {
+        row=tid/2; col=(tid%2)*4;
+        real_row=row+row_offset; real_col=col+k_offset;
+        const float4* data=reinterpret_cast<const float4*>(A+real_row*K+real_col);
+        A_tile_transposed[col][row]=data->x;
+        A_tile_transposed[col+1][row]=data->y;
+        A_tile_transposed[col+2][row]=data->z;
+        A_tile_transposed[col+3][row]=data->w;
+
+        row=tid/32; col=(tid%32)*4;
+        real_row=row+k_offset; real_col=col+col_offset;
+        data=reinterpret_cast<const float4*>(B+real_row*N+real_col);
+        B_tile[row][col]=data->x;
+        B_tile[row][col+1]=data->y;
+        B_tile[row][col+2]=data->z;
+        B_tile[row][col+3]=data->w;
+
+        __syncthreads();
+        // 等待这个 block 的所有 thread 都加载完
+
+        // printf("tid: %d, row: %d, col: %d\n",tid,row,col);
+        row=(lane_id/8)*8; col=(lane_id%8)*8;
+        // 这个 thread 负责 C 的 [row,row+8) [col,col+8) 
+        #pragma unroll
+        for(int k=0;k<BK;k++) {
+            data=reinterpret_cast<const float4*>(&A_tile_transposed[k][row+warp_row_offset]);
+            A_frag[0]=data->x;
+            A_frag[1]=data->y;
+            A_frag[2]=data->z;
+            A_frag[3]=data->w;
+            data=reinterpret_cast<const float4*>(&A_tile_transposed[k][row+warp_row_offset+4]);
+            A_frag[4]=data->x;
+            A_frag[5]=data->y;
+            A_frag[6]=data->z;
+            A_frag[7]=data->w;
+            // #pragma unroll
+            // for(int warp_col_step=0;warp_col_step<8;warp_col_step++) {
+            //     B_frag[warp_col_step]=B_tile[k][col+warp_col_step+warp_col_offset];
+            // }
+            data=reinterpret_cast<const float4*>(&B_tile[k][col+warp_col_offset]);
+            B_frag[0]=data->x;
+            B_frag[1]=data->y;
+            B_frag[2]=data->z;
+            B_frag[3]=data->w;
+            data=reinterpret_cast<const float4*>(&B_tile[k][col+warp_col_offset+4]);
+            B_frag[4]=data->x;
+            B_frag[5]=data->y;
+            B_frag[6]=data->z;
+            B_frag[7]=data->w;
+            #pragma unroll
+            for(int warp_row_step=0;warp_row_step<8;warp_row_step++) {
+                #pragma unroll
+                for(int warp_col_step=0;warp_col_step<8;warp_col_step++) {
+                    // 先算在块内的 C 的哪个位置
+                    // 行: row+warp_row_step+warp_row_offset
+                    // 列: col+warp_col_step+warp_col_offset
+                    // 然后转成 real 再加 row_offset,col_offset
+                    // 存到 C_result 的[这是这个 thread 的第几个行][这个 thread 的第几个列]
+                    real_row=row+warp_row_step+warp_row_offset+row_offset;
+                    real_col=col+warp_col_step+warp_col_offset+col_offset;
+                    if(real_row<M&&real_col<N) {
+                        C_result[warp_row_step][warp_col_step]+=A_frag[warp_row_step]*B_frag[warp_col_step];
+                    }
+                }
+            }
+
+        }
+        __syncthreads();
+    }
+    // 把 C 的结果从 register 加载回 global memory
+    row=(lane_id/8)*8; col=(lane_id%8)*8;
+    for(int warp_row_step=0;warp_row_step<8;warp_row_step++) {
+        #pragma unroll
+        for(int warp_col_step=0;warp_col_step<8;warp_col_step++) {
+            // 先算在块内的 C 的哪个位置
+            // 行: row+warp_row_step+warp_row_offset
+            // 列: col+warp_col_step+warp_col_offset
+            // 然后转成 real 再加 row_offset,col_offset
+            // 存到 C_result 的[这是这个 thread 的第几个行][这个 thread 的第几个列]
+            real_row=row+warp_row_step+warp_row_offset+row_offset;
+            real_col=col+warp_col_step+warp_col_offset+col_offset;
+            if(real_row<M&&real_col<N) {
+                C[real_row*N+real_col]=C_result[warp_row_step][warp_col_step];
+            }
+        }
+    }
+}
+```
+
+```text
+GPU: NVIDIA GeForce RTX 4060 Laptop GPU
+M = 2048, N = 2048, K = 2048
+SM count: 24
+GPU clock: 1890.00 MHz
+Average time: 3.7434 ms
+Performance: 4.5894 TFLOPS
+Peak FP32: 11.6122 TFLOPS
+FP32 utilization: 39.52%
+Max checked error: 0.00008484
+Verification mode: SAMPLED
+Verification: PASSED
+```
+
+## V8 解决 bank conflict
+
+### 优化目标
+
+```text
+注意，因为我们现在读取 shared_memory 是在加载到 A_frag,B_frag 的过程。
+然后我们是向量化加载，一次读 16B，所以我们分析 bank conflict 不需要对一个 warp 32 个 lane 一起分析；只要对 warp 每 8 个 lane 进行分析即可。
+并且，是在固定 k 的情况下，所以我们只要考虑一个 thread 负责的 C 的行，列即可。
+
+我们原先让一个 lane=0 负责 行:0~7，列:0~7
+那么考虑 lane=4，负责行: 0~7，列32~39
+那我们注意，我们要拿到这些列，需要从在 shared memory 里取回并且放到 register。
+我们考虑 lane=0 在加载 B_frag 的时候，第一次 float4：会从 shared_memory 读取 0~3 列。
+lane=4 第一次也是加载 32~35 列。
+那么会 bank conflict。
+
+解决方案：我们尽可能让每次 float4 加载的列，是连续的，并且排成 32 个。
+因为我们 8 个 lane 一组，所以我们每个 lane 一次加载 4 列。
+第一次 float4:
+lane=0: 列 0~3
+lane=1: 列 4~7
+lane=...
+lane=7: 列 28~31
+我们发现，这样就铺满了 32，是没有 bank conflict
+对第二次 float4
+lane=0: 列 32~35
+lane=1: 36~39
+lane=7: 60~63
+这样也一样。
+
+而且我们一个 warp 负责 32*64，所以够了。
+
+那么加载的行呢？利用 shared_memory 一组读取相同地址，会广播。
+我们可以让 lane=0~7 负责的行是一样的。
+lane=0~7 负责行: 0~3,16~19
+那么是可以广播的。
+```
+
+![img](cuda%20note.assets/8e35b0d999b4657881b8dac392b2d5ef_720.jpg)
+
+### code
+
+```cpp
+__global__ void gemm_v8(const float* A,const float* B,float* C,int M,int N,int K) {
+    __shared__ __align__(16) float A_tile_transposed[BK][BM],B_tile[BK][BN];
+    int tid=threadIdx.x;
+    int row_offset=BM*blockIdx.y;
+    int col_offset=BN*blockIdx.x;
+    float C_result[8][8]={0};
+    int row,col,real_row,real_col;
+    float A_frag[8],B_frag[8];
+    int lane_id=tid%32,warp_id=tid/32;
+    int warp_row_offset=(int)(warp_id/2)*32,warp_col_offset=(int)(warp_id%2)*64;
+    int lane_group_id,row_0,row_1,col_0,col_1;
+    for(int k_offset=0;k_offset<K;k_offset+=BK) {
+        row=tid/2; col=(tid%2)*4;
+        real_row=row+row_offset; real_col=col+k_offset;
+        const float4* data=reinterpret_cast<const float4*>(A+real_row*K+real_col);
+        A_tile_transposed[col][row]=data->x;
+        A_tile_transposed[col+1][row]=data->y;
+        A_tile_transposed[col+2][row]=data->z;
+        A_tile_transposed[col+3][row]=data->w;
+
+        row=tid/32; col=(tid%32)*4;
+        real_row=row+k_offset; real_col=col+col_offset;
+        data=reinterpret_cast<const float4*>(B+real_row*N+real_col);
+        B_tile[row][col]=data->x;
+        B_tile[row][col+1]=data->y;
+        B_tile[row][col+2]=data->z;
+        B_tile[row][col+3]=data->w;
+
+        __syncthreads();
+        // 等待这个 block 的所有 thread 都加载完
+
+        // printf("tid: %d, row: %d, col: %d\n",tid,row,col);
+        lane_group_id=lane_id/8;
+        row_0=lane_group_id*4;
+        row_1=row_0+16;
+        col_0=(lane_id%8)*4;
+        col_1=col_0+32;
+        #pragma unroll
+        for(int k=0;k<BK;k++) {
+            data=reinterpret_cast<const float4*>(&A_tile_transposed[k][row_0+warp_row_offset]);
+            A_frag[0]=data->x;
+            A_frag[1]=data->y;
+            A_frag[2]=data->z;
+            A_frag[3]=data->w;
+            data=reinterpret_cast<const float4*>(&A_tile_transposed[k][row_1+warp_row_offset]);
+            A_frag[4]=data->x;
+            A_frag[5]=data->y;
+            A_frag[6]=data->z;
+            A_frag[7]=data->w;
+            data=reinterpret_cast<const float4*>(&B_tile[k][col_0+warp_col_offset]);
+            B_frag[0]=data->x;
+            B_frag[1]=data->y;
+            B_frag[2]=data->z;
+            B_frag[3]=data->w;
+            data=reinterpret_cast<const float4*>(&B_tile[k][col_1+warp_col_offset]);
+            B_frag[4]=data->x;
+            B_frag[5]=data->y;
+            B_frag[6]=data->z;
+            B_frag[7]=data->w;
+            // 我们现在只能分开写 2*2=4 个循环，让 row0/1 配对 col0/1
+            // row_0 col_0
+            for(int warp_row_step=0;warp_row_step<4;warp_row_step++) {
+                for(int warp_col_step=0;warp_col_step<4;warp_col_step++) {
+                    // row_0+warp_row_step 是在 warp 内定位
+                    // +warp_row_offset 是在 block 内定位
+                    // +row_offset 是在全局定位
+                    real_row=row_0+warp_row_step+warp_row_offset+row_offset;
+                    real_col=col_0+warp_col_step+warp_col_offset+col_offset;
+                    if(real_row<M&&real_col<N) {
+                        C_result[warp_row_step][warp_col_step]+=A_frag[warp_row_step]*B_frag[warp_col_step];
+                    }
+                }
+            }
+            // row_0 col_1
+            for(int warp_row_step=0;warp_row_step<4;warp_row_step++) {
+                for(int warp_col_step=0;warp_col_step<4;warp_col_step++) {
+                    real_row=row_0+warp_row_step+warp_row_offset+row_offset;
+                    real_col=col_1+warp_col_step+warp_col_offset+col_offset;
+                    if(real_row<M&&real_col<N) {
+                        C_result[warp_row_step][warp_col_step+4]+=A_frag[warp_row_step]*B_frag[warp_col_step+4];
+                    }
+                }
+            }
+            // row_1 col_0
+            for(int warp_row_step=0;warp_row_step<4;warp_row_step++) {
+                for(int warp_col_step=0;warp_col_step<4;warp_col_step++) {
+                    real_row=row_1+warp_row_step+warp_row_offset+row_offset;
+                    real_col=col_0+warp_col_step+warp_col_offset+col_offset;
+                    if(real_row<M&&real_col<N) {
+                        C_result[warp_row_step+4][warp_col_step]+=A_frag[warp_row_step+4]*B_frag[warp_col_step];
+                    }
+                }
+            }
+            // row_1 col_1
+            for(int warp_row_step=0;warp_row_step<4;warp_row_step++) {
+                for(int warp_col_step=0;warp_col_step<4;warp_col_step++) {
+                    real_row=row_1+warp_row_step+warp_row_offset+row_offset;
+                    real_col=col_1+warp_col_step+warp_col_offset+col_offset;
+                    if(real_row<M&&real_col<N) {
+                        C_result[warp_row_step+4][warp_col_step+4]+=A_frag[warp_row_step+4]*B_frag[warp_col_step+4];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    lane_group_id=lane_id/8;
+    row_0=lane_group_id*4;
+    row_1=row_0+16;
+    col_0=(lane_id%8)*4;
+    col_1=col_0+32;
+    // 把 C 的结果从 register 加载回 global memory
+    for(int warp_row_step=0;warp_row_step<4;warp_row_step++) {
+        for(int warp_col_step=0;warp_col_step<4;warp_col_step++) {
+            // row_0+warp_row_step 是在 warp 内定位
+            // +warp_row_offset 是在 block 内定位
+            // +row_offset 是在全局定位
+            real_row=row_0+warp_row_step+warp_row_offset+row_offset;
+            real_col=col_0+warp_col_step+warp_col_offset+col_offset;
+            if(real_row<M&&real_col<N) {
+                C[real_row*N+real_col]=C_result[warp_row_step][warp_col_step];
+            }
+        }
+    }
+    // row_0 col_1
+    for(int warp_row_step=0;warp_row_step<4;warp_row_step++) {
+        for(int warp_col_step=0;warp_col_step<4;warp_col_step++) {
+            real_row=row_0+warp_row_step+warp_row_offset+row_offset;
+            real_col=col_1+warp_col_step+warp_col_offset+col_offset;
+            if(real_row<M&&real_col<N) {
+                C[real_row*N+real_col]=C_result[warp_row_step][warp_col_step+4];
+            }
+        }
+    }
+    // row_1 col_0
+    for(int warp_row_step=0;warp_row_step<4;warp_row_step++) {
+        for(int warp_col_step=0;warp_col_step<4;warp_col_step++) {
+            real_row=row_1+warp_row_step+warp_row_offset+row_offset;
+            real_col=col_0+warp_col_step+warp_col_offset+col_offset;
+            if(real_row<M&&real_col<N) {
+                C[real_row*N+real_col]=C_result[warp_row_step+4][warp_col_step];
+            }
+        }
+    }
+    // row_1 col_1
+    for(int warp_row_step=0;warp_row_step<4;warp_row_step++) {
+        for(int warp_col_step=0;warp_col_step<4;warp_col_step++) {
+            real_row=row_1+warp_row_step+warp_row_offset+row_offset;
+            real_col=col_1+warp_col_step+warp_col_offset+col_offset;
+            if(real_row<M&&real_col<N) {
+                C[real_row*N+real_col]=C_result[warp_row_step+4][warp_col_step+4];
+            }
+        }
+    }
+}
+```
+
+```text
+GPU: NVIDIA GeForce RTX 4060 Laptop GPU
+M = 2048, N = 2048, K = 2048
+SM count: 24
+GPU clock: 1890.00 MHz
+Average time: 3.2847 ms
+Performance: 5.2303 TFLOPS
+Peak FP32: 11.6122 TFLOPS
+FP32 utilization: 45.04%
+Max checked error: 0.00008484
+Verification mode: SAMPLED
+Verification: PASSED
+```
+
