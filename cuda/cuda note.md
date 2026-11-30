@@ -2170,7 +2170,7 @@ NCU 可以统计 warp 等待地原因；这就是 warp stall reasons。
 | Wait             | 等待固定延迟指令的依赖                              |
 | Not Selected     | Warp 已经就绪，但 Scheduler 选择了其他 Warp         |
 
-# reduce
+# memory bound 的经典：reduce
 
 ## V0
 
