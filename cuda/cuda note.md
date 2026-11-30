@@ -3878,3 +3878,1788 @@ Verification mode: SAMPLED
 Verification: PASSED
 ```
 
+## V8.5
+
+### opus 5.5
+
+先说一下我看你笔记后的判断：warp、warp scheduler、延迟隐藏、occupancy、stall reason、bank conflict、float4，这些你都学过了。上面那段话让你懵，主要是因为缺了四块拼图：
+
+1. **一行 C++ 代码，到 GPU 上会变成几条指令？**（SASS、FFMA、IADD、ISETP 分别是什么）
+2. **峰值 11.6 TFLOPS 是怎么算出来的？**（"指令发射"指什么）
+3. **compute bound 是什么意思？为什么现在多几条指令就会变慢？**
+4. **为什么说那个 if 根本没起到保护作用？**
+
+一块一块讲，讲完再写 V8.5。
+
+---
+
+#### 补课 1：一行 C++ 并不等于一条指令
+
+GPU 不认识 C++。nvcc 编译的过程大致是：
+
+```text
+你的 .cu 代码 → PTX（中间语言，类似"GPU 汇编草稿"）→ SASS（GPU 真正执行的机器指令）
+```
+
+**SASS 就是 GPU 实际一条一条执行的指令。** 你写的一行代码，可能对应好几条 SASS 指令。
+
+拿你 V8 最内层的这几行举例：
+
+```cpp
+real_row = row_0 + warp_row_step + warp_row_offset + row_offset;
+real_col = col_0 + warp_col_step + warp_col_offset + col_offset;
+if (real_row < M && real_col < N)
+    C_result[i][j] += A_frag[i] * B_frag[j];
+```
+
+编译后大致会变成这样（示意）：
+
+```text
+IADD   R10, R2, R3        ← 整数加法：算 real_row
+IADD   R11, R4, R5        ← 整数加法：算 real_col
+ISETP  P0, R10, M         ← 整数比较：real_row < M ? 结果存进"谓词寄存器" P0
+ISETP  P0, R11, N, P0     ← 整数比较：real_col < N ? 和上一个结果取"与"
+@P0 FFMA R20, R6, R7, R20 ← 只有 P0 为真才执行：R20 = R6*R7 + R20
+```
+
+几个名词对照：
+
+| 名词         | 是什么                                                       | 对应你的代码                     |
+| ------------ | ------------------------------------------------------------ | -------------------------------- |
+| **FFMA**     | Float Fused Multiply-Add，一条指令完成 `c = a*b + c`（就是教程 1.3 节讲的 FMA） | `C_result += A_frag * B_frag`    |
+| **IADD**     | 整数加法                                                     | 算 `real_row`、`real_col`        |
+| **ISETP**    | 整数比较，把结果设到谓词寄存器                               | `real_row < M`                   |
+| **谓词 @P0** | "条件执行"：条件为假时这条指令不生效，但**发射这条指令的那个周期照样被占掉了** | `if (...)`                       |
+| **LDS**      | 从 shared memory 读数据                                      | 读 `A_tile_transposed`、`B_tile` |
+
+**重点：真正在做 GEMM 有用功的只有 FFMA，其他指令都是"辅助开销"。**
+
+---
+
+#### 补课 2：峰值 11.6 TFLOPS 是怎么来的？
+
+你笔记里写过：**每个 SM 有 4 个 warp scheduler，每个时钟周期从就绪的 warp 里挑一个，发射一条指令。**
+
+再补一个硬件事实：4060 每个 SM 有 128 个 FP32 计算单元，分到 4 个 scheduler 下，**每个 scheduler 管 32 个**，正好对应一个 warp 的 32 个线程。
+
+所以一个 scheduler 在某个周期发射一条 FFMA，就等于"32 个线程各做一次乘加 = 32 × 2 = 64 FLOP"。
+
+把整块 GPU 加起来：
+
+$$
+24\ \text{SM} \times 4\ \text{scheduler} \times 32 \times 2\ \text{FLOP} \times 1.89\ \text{GHz} \approx 11.6\ \text{TFLOPS}
+$$
+
+---
+
+对，1.89 GHz 就是 GPU 时钟**每秒走 18.9 亿个周期**（1 GHz = 10⁹ 周期/秒）。
+
+整个公式拆开看：
+
+```text
+24 SM × 4 scheduler × 32 线程 × 2 FLOP   = 每个周期 6144 FLOP（整块 GPU 加起来）
+                                ↓ × 每秒周期数
+6144 × 1.89×10⁹ ≈ 1.16×10¹³ FLOP/s = 11.6 TFLOPS
+```
+
+也就是 **"每个周期最多能做多少 FLOP" × "每秒有多少个周期"**。
+
+还有两点要注意：
+- 1.89 GHz 是你程序读出来的 boost 频率。笔记本 GPU 一发热、受功耗墙限制就会降频，实际跑的时候可能更低。所以这个峰值是理论上限，实际能用的会小一些。
+- 这也说明你 kernel 慢掉的每个周期为什么都很"贵"：每浪费一个周期，就少了 6144 FLOP。
+
+---
+
+这和你程序打印出来的 `Peak FP32: 11.6122 TFLOPS` 完全对得上。
+
+**这个峰值有个隐含前提：每个 scheduler 在每个周期发射的都是 FFMA。** 如果某个周期它发射的是 IADD 或 ISETP，这个周期就没有做浮点乘加，那 64 FLOP 就丢了。（这是简化模型，但用来理解够了。）
+
+所以有一个很直观的上限：
+
+$$
+\text{FP32 利用率上限} \approx \frac{\text{FFMA 指令数}}{\text{总指令数}}
+$$
+
+**举个例子**：在你的 kernel 里，每个线程每处理一个 `k`：
+
+- **理想情况**：4 条 LDS.128（取 frag）+ 64 条 FFMA → FFMA 占比 64/68 ≈ **94%**
+- **假设每条 FFMA 还附带 2 条辅助指令**：4 + 64 + 128 = 196 → FFMA 占比 64/196 ≈ **33%**
+
+上面提到的"指令发射"瓶颈，说的就是这件事。
+
+> 你的 V8 跑到了 45%，比 33% 高，说明编译器已经帮你把一部分索引计算优化掉了，但不一定全部去掉了。实际剩下多少，要看 SASS（后面教你怎么看）。
+
+---
+
+#### 补课 3：为什么以前多几条指令不要紧，现在就要紧了？
+
+结合你笔记里的 **stall reason** 来理解：
+
+**Naive / 早期版本（memory bound，访存受限）：**
+
+```text
+Warp 0: [发射 LDG] [等内存...400 cycles...（Long Scoreboard）] [算一点]
+Warp 1:  [发射 LDG] [等内存.................] [算一点]
+scheduler: 大部分周期都"找不到就绪的 warp"，空着
+```
+scheduler 本来就闲着，你多塞几条 IADD 进去，只是把空闲的周期用掉一些，**总时间几乎不变**。瓶颈在"等数据"。
+
+**现在（tiling 之后，接近 compute bound，计算受限）：**
+数据在 shared memory 和寄存器里被反复复用，warp 很少等数据了，**scheduler 几乎每个周期都有事做**。这时候每条指令都在抢同一个资源，也就是发射槽。多一条 IADD，就少一条 FFMA。
+
+可以用收银台来类比：
+- **memory bound** = 顾客很少，收银员大半时间在发呆，多扫一件赠品没什么影响。
+- **compute bound** = 门口排着长队，收银员每扫一件赠品，后面的人就得多等一下。
+
+**这就是为什么优化到这个阶段，"删掉没用的指令"开始变得很值钱。**
+
+---
+
+#### 补课 4：为什么那个 if 没起到保护作用？
+
+看你加载 A 的代码：
+
+```cpp
+real_row = row + row_offset;
+const float4* data = reinterpret_cast<const float4*>(A + real_row*K + real_col);  // 没有任何检查
+A_tile_transposed[col][row] = data->x;
+```
+
+假设 M = 2000（不是 128 的倍数），最后一个 block 负责第 1920～2047 行，**第 2000～2047 行根本不存在**。加载阶段已经读到了数组外面的内存（读到垃圾值，或者直接崩溃）。之后在计算阶段再写 `if (real_row < M)`，已经来不及了。
+
+正确的边界处理只需要放在两个地方：
+
+| 位置          | 做法                                                 |
+| ------------- | ---------------------------------------------------- |
+| **加载时**    | 越界的位置不去读 global，直接往 shared memory 里写 0 |
+| **写回 C 时** | 越界的位置不写                                       |
+
+为什么计算阶段可以完全不检查？因为越界的数据已经被填成了 0，算出来的结果要么是加了 0，要么落在 C 中不会被写回的位置，**不会影响正确的结果**。
+
+**V8.5 的策略更简单**：先规定 M、N 是 128 的倍数，K 是 8 的倍数，在 host 端检查一下就行（你测试用的 2048 满足这个条件）。通用尺寸的补 0 加载以后再做。
+
+---
+
+#### 进入 V8.5
+
+##### 要改的 4 处
+
+1. **最内层去掉 if 和 `real_row/real_col` 的计算**，只保留纯 FFMA。
+2. **把 4 个 4×4 循环合并成 1 个 8×8 循环。** 你仔细看会发现：`A_frag[0..3]` 对应 `row_0` 那几行，`A_frag[4..7]` 对应 `row_1` 那几行，B 也一样。所以 4 个循环拼起来，就是 `C_result[i][j] += A_frag[i]*B_frag[j]`（i、j 都是 0～7）。**"行和列具体在哪"只有写回 C 的时候才需要知道。**
+3. **和 `k_offset` 无关的坐标提到循环外面，只算一次**（你原来每轮都重新算 `row/col`）。
+4. **B 写入 shared memory、C 写回 global 都改成 float4**（你在 reduce V7 里用过）。
+
+##### 代码
+
+```cpp
+__global__ void gemm_v8_5(const float* A, const float* B, float* C, int M, int N, int K) {
+    __shared__ __align__(16) float A_tile_transposed[BK][BM], B_tile[BK][BN];
+    int tid = threadIdx.x;
+    int lane_id = tid % 32, warp_id = tid / 32;
+    int row_offset = BM * blockIdx.y, col_offset = BN * blockIdx.x;
+    int warp_row_offset = (warp_id / 2) * 32, warp_col_offset = (warp_id % 2) * 64;
+
+    // ===== 和 k_offset 无关的坐标：循环外只算一次 =====
+    // 搬运用：每个 thread 搬 A 的一个 float4、B 的一个 float4
+    int a_row = tid / 2,  a_col = (tid % 2) * 4;
+    int b_row = tid / 32, b_col = (tid % 32) * 4;
+    // 计算用：block 内坐标（已经加上了 warp 偏移）
+    int row_0 = (lane_id / 8) * 4 + warp_row_offset, row_1 = row_0 + 16;
+    int col_0 = (lane_id % 8) * 4 + warp_col_offset, col_1 = col_0 + 32;
+
+    float C_result[8][8] = {0};
+    float A_frag[8], B_frag[8];
+
+    for (int k_offset = 0; k_offset < K; k_offset += BK) {
+        // ---- global → shared ----
+        float4 a = *reinterpret_cast<const float4*>(A + (row_offset + a_row) * K + k_offset + a_col);
+        A_tile_transposed[a_col + 0][a_row] = a.x;
+        A_tile_transposed[a_col + 1][a_row] = a.y;
+        A_tile_transposed[a_col + 2][a_row] = a.z;
+        A_tile_transposed[a_col + 3][a_row] = a.w;
+
+        float4 b = *reinterpret_cast<const float4*>(B + (k_offset + b_row) * N + col_offset + b_col);
+        *reinterpret_cast<float4*>(&B_tile[b_row][b_col]) = b;   // B 不用转置，直接整个 float4 写入
+        __syncthreads();
+
+        // ---- 计算：只剩 LDS + FFMA ----
+        #pragma unroll
+        for (int k = 0; k < BK; k++) {
+            float4 t;
+            t = *reinterpret_cast<const float4*>(&A_tile_transposed[k][row_0]);
+            A_frag[0] = t.x; A_frag[1] = t.y; A_frag[2] = t.z; A_frag[3] = t.w;
+            t = *reinterpret_cast<const float4*>(&A_tile_transposed[k][row_1]);
+            A_frag[4] = t.x; A_frag[5] = t.y; A_frag[6] = t.z; A_frag[7] = t.w;
+            t = *reinterpret_cast<const float4*>(&B_tile[k][col_0]);
+            B_frag[0] = t.x; B_frag[1] = t.y; B_frag[2] = t.z; B_frag[3] = t.w;
+            t = *reinterpret_cast<const float4*>(&B_tile[k][col_1]);
+            B_frag[4] = t.x; B_frag[5] = t.y; B_frag[6] = t.z; B_frag[7] = t.w;
+
+            #pragma unroll
+            for (int i = 0; i < 8; i++)
+                #pragma unroll
+                for (int j = 0; j < 8; j++)
+                    C_result[i][j] += A_frag[i] * B_frag[j];   // 64 条纯 FFMA
+        }
+        __syncthreads();
+    }
+
+    // ---- 写回：边界检查只放在这里 ----
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int r  = row_offset + (i < 4 ? row_0 + i : row_1 + (i - 4));   // 第 i 个 frag 行对应的全局行
+        int c0 = col_offset + col_0;
+        int c1 = col_offset + col_1;
+        if (r < M) {
+            if (c0 + 3 < N)
+                *reinterpret_cast<float4*>(&C[r * N + c0]) =
+                    make_float4(C_result[i][0], C_result[i][1], C_result[i][2], C_result[i][3]);
+            if (c1 + 3 < N)
+                *reinterpret_cast<float4*>(&C[r * N + c1]) =
+                    make_float4(C_result[i][4], C_result[i][5], C_result[i][6], C_result[i][7]);
+        }
+    }
+}
+```
+
+host 端启动前加一个检查：
+
+```cpp
+if (M % BM != 0 || N % BN != 0 || K % BK != 0) {
+    printf("V8.5 only supports M,N multiple of %d and K multiple of %d\n", BM, BK);
+    return;
+}
+```
+
+##### 怎么验证"指令真的变少了"（第一次接触 SASS）
+
+**方法一：直接数 FFMA。** 先单独编译出 cubin 文件，再用 PowerShell 统计：
+
+```powershell
+nvcc -arch=sm_89 -cubin -o gemm.cubin gemm.cu
+cuobjdump -sass gemm.cubin > gemm.sass
+```
+
+打开 `gemm.sass`，搜索 `gemm_v8` 和 `gemm_v8_5`，对比两个函数里 FFMA 附近还有没有成片的 `ISETP`、`IADD` 夹在中间。理想情况下，V8.5 的主循环里应该是一大片连续的 FFMA，中间偶尔夹几条 LDS。
+
+**方法二：用 NCU**（你笔记里用过）：
+
+```bash
+ncu --kernel-name regex:gemm_v8 --section InstructionStats --section WarpStateStats ./gemm
+```
+
+看两个数：
+- **Executed Instructions（总指令数）**：V8.5 应该比 V8 少。
+- **stall reason 的分布**：这个留着，下一步做双缓冲的时候要用来对比。
+
+##### 预期结果
+
+- 如果编译器之前已经把 V8 的检查优化掉了大部分，提升可能只有几个百分点。**这本身也是一个结论**：瓶颈不在这里，下一步该去处理"等数据"的问题。
+- 如果提升明显，就说明之前确实有大量发射槽被辅助指令占掉了。
+
+无论哪种结果，你都**亲眼看过了一次 SASS**。从这一步开始，你在判断优化效果时可以看实际执行的指令，不只是靠猜。
+
+---
+
+跑完以后把 V8.5 的性能数字发给我；如果方便，也发一下 NCU 的总指令数或 stall reason 截图。下一步的**双缓冲**要解决的是"等数据"（Long Scoreboard / Barrier）这类 stall。到时候我会用你实测的 stall 数据来讲：它为什么有效，以及改完之后效果体现在哪里。
+
+### v8.5 性能数字分析
+
+#### 0. FP32 utilization
+
+```text
+GPU: NVIDIA GeForce RTX 4060 Laptop GPU
+M = 2048, N = 2048, K = 2048
+SM count: 24
+GPU clock: 1890.00 MHz
+Average time: 2.8653 ms
+Performance: 5.9958 TFLOPS
+Peak FP32: 11.6122 TFLOPS
+FP32 utilization: 51.63%
+Max checked error: 0.00008484
+Verification mode: SAMPLED
+Verification: PASSED
+```
+
+
+
+先说一个容易踩的坑：**ncu 底下打印出来的 7.38 ms / 20% 是不准的。** ncu 要把 kernel 重放好几遍（输出里写着 `9 passes`），还会让所有 kernel 串行执行，计时会被拖慢。**性能数字请不挂 ncu 直接跑 `./gemm` 来看**，ncu 只用来看指标。
+
+还有一点：`regex:gemm_v8` 会同时匹配 `gemm_v8` 和 `gemm_v8_5`，这次 profile 到的是 **gemm_v8_5**（输出第一行写了）。
+
+下面逐个读这几个指标。
+
+---
+
+#### 1. Instruction Statistics：指令数
+
+| 指标                  | 数值        | 含义                                                         |
+| --------------------- | ----------- | ------------------------------------------------------------ |
+| Executed Instructions | 295,059,456 | 整个 kernel 一共执行了多少条 **warp 指令**（一个 warp 执行一条算 1 条，不是乘以 32 个线程） |
+| Issued Instructions   | 295,066,706 | 发射了多少条。和 Executed 几乎一样，说明基本没有指令被"重新发射"，正常 |
+| Avg. … Per Scheduler  | 3,073,536   | 平均到每个 scheduler 的指令数：295M ÷ 96 个 scheduler（24 SM × 4）= 3.07M ✓ |
+
+##### 我们来手算一下：这些指令里有多少是 FFMA？
+
+**理论上需要多少条 FFMA**：GEMM 一共需要 2MNK FLOP，一条 warp 级的 FFMA 能做 32 线程 × 2 = 64 FLOP：
+
+$$
+\frac{2 \times 2048^3}{64} = 268{,}435{,}456 \text{ 条 FFMA}
+$$
+
+**FFMA 占比**：
+
+$$
+\frac{268.4\text{M}}{295.1\text{M}} \approx 91\%
+$$
+
+也可以换个角度看：一共 256 个 block × 8 个 warp = 2048 个 warp，每个 warp 要循环 K/BK = 256 轮：
+
+$$
+\frac{295{,}059{,}456}{2048 \times 256} \approx 563 \text{ 条指令/每个 warp/每轮}
+$$
+
+理想值是 8 个 k × (4 条 LDS + 64 条 FFMA) = 544 条，**每轮只多了大约 19 条**。这 19 条是 global 加载、写 shared memory、`__syncthreads`、循环控制这些必须的开销。
+
+**结论：V8.5 的指令组成已经接近理想了。** 上一轮说的"辅助指令占掉发射槽"这个问题，在 V8.5 里基本已经解决。
+
+> **对比实验**：把 `--kernel-name regex:gemm_v8` 换成 `--kernel-name gemm_v8`（不加 `regex:` 就是精确匹配），再跑一次看 V8 的 Executed Instructions。
+> - 如果 V8 明显更多（比如 400M 以上），说明那些 if 确实浪费了发射槽，V8.5 不挂 ncu 实测应该会变快。
+> - 如果 V8 也是 295M 左右，说明编译器之前已经帮你优化掉了。**这也是一个有价值的结论：瓶颈不在指令数。**
+
+---
+
+#### 2. Warp State Statistics：warp 在干什么
+
+| 指标                                   | 数值     | 含义                                                         |
+| -------------------------------------- | -------- | ------------------------------------------------------------ |
+| **Warp Cycles Per Issued Instruction** | **5.72** | **平均每个 warp 每隔 5.72 个周期才能发射一条指令。** 其余时间它都处于 stall（等待）状态 |
+| Avg. Active Threads Per Warp           | 32       | warp 里 32 个线程都在活跃，**没有 warp 分歧**（你笔记 6.2 节讲的那个） |
+| Avg. Not Predicated Off Threads        | 31.94    | 几乎没有指令因为谓词为假而"空转"，符合预期                   |
+
+##### 5.72 这个数字最关键，要和你学过的 occupancy 联系起来看
+
+回忆一下你笔记里的结论：**一个 scheduler 每周期从就绪的 warp 里挑一个来发射。** 那么：
+
+$$
+\text{每个 scheduler 平均每周期发射几条} \approx \frac{\text{这个 scheduler 上的 warp 数}}{\text{Warp Cycles Per Issued Instruction}}
+$$
+
+举个例子（你的 kernel 具体能驻留几个 warp，后面会教你查）：如果每个 scheduler 上只有 4 个 warp：
+
+$$
+\frac{4}{5.72} \approx 0.70
+$$
+
+意思是 **scheduler 大约有 30% 的周期是空闲的**：手上 4 个 warp 全都在等，挑不出能发射的。
+
+把两个比例乘起来，就能看出你的上限：
+
+```text
+发射槽利用率 ≈ 70%    （有 30% 的周期在空等）
+× FFMA 占比   ≈ 91%    （发射出去的指令里，91% 是有用功）
+≈ 64% 左右的理论上限，再算上收尾的 wave 不满、实际频率达不到 1890MHz，就接近你实测的 45%～50% 了
+```
+
+所以**现在的主要矛盾已经不是"指令太多"，而是"warp 在等"**。要让发射率接近 1，只有两条路：
+
+1. **增加 warp 数**（提高 occupancy），让 scheduler 有更多 warp 可以挑。
+2. **降低 5.72**：让每个 warp 少等一会儿。
+
+具体选哪条路，要先弄清楚 **这 5.72 个周期到底花在了等什么上**。这就是下一步要看的。
+
+##### 两个比例相乘的意义
+
+这两个比例相乘,是把"scheduler 每周期有没有发射指令"和"发射出去的指令是不是 FFMA"两个条件叠在一起,估算 FP32 利用率的上限。
+
+##### 为什么要相乘
+
+峰值 11.6 TFLOPS 的前提是:**每个 scheduler 的每个周期,都发射了一条 FFMA**。实际上有两处会打折:
+
+1. **发射槽利用率(≈70%)**:每 100 个周期里,只有约 70 个周期 scheduler 发射了指令,另外 30 个周期因为所有 warp 都在等而空着。
+2. **FFMA 占比(≈91%)**:发射出去的指令里,只有 91% 是 FFMA,其余 9% 是 LDS、LDG、同步、循环控制等,它们占了发射槽但不做乘加。
+
+用 100 个周期来算:
+
+```text
+100 个周期
+ → 70 个周期发射了指令          (打 7 折)
+ → 这 70 条里 91% 是 FFMA ≈ 64 条   (再打 91 折)
+ → 64 个周期在做有效乘加 / 100 个周期 = 64%
+```
+
+数学上就是:
+
+$$
+\text{FP32 利用率} \approx \frac{\text{发射的指令数}}{\text{总周期数}} \times \frac{\text{FFMA 数}}{\text{发射的指令数}} = \frac{\text{FFMA 数}}{\text{总周期数}}
+$$
+
+中间的"发射的指令数"约掉了,剩下的就是**每周期发射了多少条 FFMA**。这正好是峰值的定义,所以相乘得到的就是利用率的上限。
+
+##### 它说明了什么
+
+两个比例的作用不一样:
+
+- **91% 这项几乎没什么优化空间了**。FFMA 占比已经接近理想值(544 条里 512 条,约 94%),V8.5 基本做到了。
+- **70% 这项才是短板**。它是 warp 在等数据造成的,所以后面才要上双缓冲、提升 occupancy。
+
+所以结论是:**瓶颈不在"指令太多",而在"发射槽有空闲"**。
+
+##### 要注意的地方
+
+- **70% 是我的假设**:我假设每个 scheduler 上有 4 个 warp,然后用 4 ÷ 5.72 ≈ 0.70 估出来的。你的 kernel 实际驻留几个 warp,要看 Occupancy 那一节(Registers Per Thread、Block Limit)才能确定。算出来如果不是 4,这个 70% 就要重算。
+- **64% 只是粗略估算**。它没算 wave 收尾、实际频率低于 1890 MHz 等因素,所以实测值(45% 左右)比它低。
+- **更直接的验证办法**:NCU 的 SchedulerStats 里有 `Issue Slots Busy` 和 `No Eligible` 两项,可以直接读出"发射槽忙了多少、有多少周期没有可发射的 warp"。这比用 5.72 反推准确,你贴出输出,我们就能把这个 70% 校准成实测值。
+
+---
+
+#### 3. 下一步：把 5.72 拆开（stall reason 的具体分布）
+
+命令行默认只打印汇总数字，不打印 stall 的明细。用下面两条命令补上：
+
+```bash
+# ① 看每个 stall reason 各占多少周期（这些数加起来大约等于 5.72）
+ncu --kernel-name gemm_v8_5 --launch-skip 5 --launch-count 1 \
+    --metrics regex:smsp__average_warps_issue_stalled_.*_per_issue_active\.ratio \
+    ./gemm
+
+# ② 看 occupancy：每个线程用了多少寄存器、每个 SM 能驻留几个 block / warp
+ncu --kernel-name gemm_v8_5 --launch-skip 5 --launch-count 1 \
+    --section LaunchStats --section Occupancy --section SchedulerStats \
+    ./gemm
+```
+
+第 ① 条输出里有很多行，你先只看这几个（名字中间那一段），对应你笔记里那张表：
+
+| 指标名里含                    | 对应的 stall                          | 如果它很大，说明                                          |
+| ----------------------------- | ------------------------------------- | --------------------------------------------------------- |
+| `long_scoreboard`             | 等 global memory                      | 加载下一个 tile 的数据时在干等 → **双缓冲**就是解决这个的 |
+| `barrier`                     | 等 `__syncthreads`                    | 每轮 2 个 barrier，大家互相等 → 双缓冲可以减到 1 个       |
+| `short_scoreboard`            | 等 shared memory（LDS）               | 取 frag 后马上就用 → 寄存器层双缓冲                       |
+| `math_pipe_throttle` / `wait` | 计算单元忙不过来 / 指令之间有固定延迟 | 这种是"好的 stall"，说明已经在拼命算了                    |
+| `not_selected`                | 已经就绪，但 scheduler 选了别的 warp  | 也是好事，说明 warp 够用                                  |
+
+第 ② 条里重点看：**Registers Per Thread**、**Block Limit Registers**、**Achieved Occupancy**、**Issue Slots Busy / No Eligible**。
+
+把这两条命令的输出贴给我，我们就能确定：
+- 5.72 主要卡在哪一类 stall 上；
+- 每个 scheduler 实际有几个 warp。
+
+到时候我再用**你自己测出来的数据**讲双缓冲为什么有效，以及改完之后应该在哪个指标上看到变化。
+
+这组数据很完整，已经能看出下一步该往哪里走了。先顺带说一句：V8.5 从 5.23 涨到了 **5.59 TFLOPS（45% → 48%）**，说明去掉内层的边界检查确实有效，大约快了 7%。
+
+---
+
+### 拆开 stall reason
+
+#### 0. 什么是 LDG,STS
+
+**STS** 是 **Store to Shared memory**,也就是把数据写进 shared memory 的那条 SASS 指令。
+
+它和你已经见过的几个名字是一组的:
+
+| 指令    | 全称             | 对应的操作                  |
+| ------- | ---------------- | --------------------------- |
+| **LDG** | Load from Global | 从 global memory 读到寄存器 |
+| **STG** | Store to Global  | 把寄存器写回 global memory  |
+| **LDS** | Load from Shared | 从 shared memory 读到寄存器 |
+| **STS** | Store to Shared  | 把寄存器写进 shared memory  |
+
+后面常带宽度后缀,比如 `LDS.128` 是一次读 128 bit,也就是一个 float4。`STS.128` 同理,一次写 float4。
+
+在你的 GEMM 里,一个 k-tile 的流程是:
+
+```text
+LDG(global → 寄存器) → STS(寄存器 → shared) → __syncthreads → LDS(shared → frag) → FFMA
+```
+
+对应你代码里的这几行:
+
+```cpp
+float4 a = *reinterpret_cast<const float4*>(A + ...);   // LDG.128
+A_tile_transposed[a_col + 0][a_row] = a.x;              // STS(标量,共 4 条)
+*reinterpret_cast<float4*>(&B_tile[b_row][b_col]) = b;  // STS.128
+```
+
+注意 A 的写入是**转置写**,4 个元素落在不同行,没法合成一条向量写,所以是 4 条标量 `STS`。B 是连续写,只要 1 条 `STS.128`。
+
+我之前写 `LDG → STS` 的时候,提到的 LDG 之后要等几百个周期才能用来 STS,就是双缓冲要解决的问题。
+
+#### 1. 先用你的数据验证上次的公式
+
+上次说过：每个 scheduler 平均每周期发射几条 ≈ warp 数 ÷ Warp Cycles Per Issued Instruction。
+
+$$
+\frac{3.85\ (\text{Active Warps Per Scheduler})}{5.72} = 0.67
+$$
+
+NCU 实测的 **Issued Warp Per Scheduler = 0.67**，完全对上 ✓。**No Eligible = 32.74%**：有大约三分之一的周期，scheduler 手上 4 个 warp 全都在等，什么也发射不了。这些周期就是白白丢掉的算力。
+
+---
+
+#### 2. 把 5.72 拆开
+
+你贴的这些 stall 数值加起来正好等于 5.72。我把它们分成两类：
+
+| 类别   | stall                          | 周期     | 怎么理解                                                     |
+| ------ | ------------------------------ | -------- | ------------------------------------------------------------ |
+| ✅ 无害 | `selected`                     | 1.00     | 发射指令本身占的那 1 个周期，每条指令都有，去不掉            |
+| ✅ 无害 | `not_selected`                 | 1.69     | 这个 warp 已经就绪，只是 scheduler 这周期选了别的 warp。scheduler 没闲着，所以不算浪费 |
+| ❌ 损失 | **`long_scoreboard`**          | **0.90** | 等 global memory：`float4 a = A[...]` 读进来后**马上**就要写入 shared memory，只能干等几百个周期 |
+| ❌ 损失 | **`short_scoreboard`**         | **0.86** | 等 shared memory：`A_frag = A_tile[...]` 读出来后**马上**就拿去做 FFMA |
+| ❌ 损失 | `dispatch_stall`               | 0.54     | 指令已经准备好了，但被硬件的分发环节卡住。这和寄存器 bank 冲突这类底层细节有关（教程第十八章），先不管 |
+| ❌ 损失 | **`barrier`**                  | **0.42** | 等 `__syncthreads`，你每轮有 2 个                            |
+| ❌ 损失 | `wait` / `mio_throttle` / 其他 | 约 0.3   | 零碎的，先不管                                               |
+
+**加粗的三项合计 0.90 + 0.86 + 0.42 ≈ 2.2 个周期，占全部损失的一大半。** 它们有一个共同点：**数据刚开始读，下一条指令就要用它。**
+
+---
+
+#### 3. NCU 的建议：提高 occupancy？在 GEMM 里这是个陷阱
+
+NCU 最后提示你：occupancy 只有 33%，原因是寄存器用得太多，"预计能提速 66%"。先看看这个限制是怎么来的：
+
+```text
+每个线程 127 个寄存器（分配时按 128 算）× 每个 block 256 个线程 = 每个 block 32768 个寄存器
+每个 SM 一共 65536 个寄存器 → 只放得下 2 个 block = 16 个 warp
+每个 SM 最多支持 48 个 warp → 16/48 = 33%
+```
+
+**但在 GEMM 里，寄存器多不是浪费，它们就是"数据复用"本身**（教程第十章讲的 trade-off）：
+
+|                   | 8×8 thread tile（现在）        | 4×4 thread tile（为了提高 occupancy） |
+| ----------------- | ------------------------------ | ------------------------------------- |
+| 寄存器            | 约 127                         | 约 50                                 |
+| 每个 k 需要的 LDS | 4 条 LDS.128 → 换来 64 条 FFMA | 2 条 LDS.128 → 只换来 16 条 FFMA      |
+| LDS : FFMA        | 1 : 16                         | 1 : 8，shared memory 的压力翻倍       |
+
+为了多放几个 warp 而缩小 tile，等于把辛辛苦苦做出来的寄存器复用又丢掉了。**高性能的 GEMM 普遍就是低 occupancy 在跑。** 所以 NCU 的这条提示是通用规则，**不要照着做**。
+
+---
+
+#### 4. 那为什么切换 warp 也掩盖不了这些等待？
+
+你笔记里写过，延迟隐藏靠的是"Warp A 在等，就切到 Warp B 去算"。这招在这里不太灵，原因有两个：
+
+1. **warp 本来就少**：每个 scheduler 只有大约 4 个 warp 可以挑。
+2. **`__syncthreads` 让 warp 变得"步调一致"**：同一个 block 里的 warp 被 barrier 拉到同一起跑线上，然后**同时**去加载 global、**同时**等数据、**同时**到达下一个 barrier。大家在同一时刻一起等，scheduler 就挑不出可以发射的 warp。
+
+```text
+时间 →
+warp0: [LDG][等......][STS][barrier][算算算算算][barrier][LDG][等......]
+warp1: [LDG][等......][STS][barrier][算算算算算][barrier][LDG][等......]
+warp2: ...同上
+                ↑ 这一段大家一起等 → No Eligible
+```
+
+**既然靠"换别的 warp"不够用，就只能让每个 warp 自己别等**：提前把数据读进来，读的同时继续算手上已有的数据。这就是**双缓冲**。
+
+---
+
+#### 5. 双缓冲正好对准这三项
+
+| 双缓冲的哪部分                                               | 解决哪个 stall          | 原理                                                 |
+| ------------------------------------------------------------ | ----------------------- | ---------------------------------------------------- |
+| shared memory 双缓冲：本轮开头就发起下一个 tile 的 LDG，算完本轮再把它写进 shared memory | `long_scoreboard` 0.90  | 从发起读取到使用之间，隔了 512 条 FFMA，足够数据返回 |
+| 两个 shared memory buffer 轮流用                             | `barrier` 0.42          | 每轮 2 个 barrier 减为 1 个                          |
+| 寄存器 frag 双缓冲：算第 k 步时，同时预取第 k+1 步的 frag    | `short_scoreboard` 0.86 | 从读取到使用之间，隔了 64 条 FFMA                    |
+
+**粗略估算一下效果**：如果这 2.2 个周期能去掉一半：
+
+$$
+\text{cycles/inst} \approx 5.72 - 1.1 = 4.6,\quad \text{发射率} \approx \frac{3.85}{4.6} \approx 0.84
+$$
+
+和现在的 0.67 比，大约能提升 25%。这只是估算，实测可能达不到，最后以实测为准。
+
+---
+
+#### 6. ⚠️ 动手前必须知道的坑：寄存器卡在边界上
+
+现在是 **127 个寄存器，正好卡在 128 这条线上**。双缓冲会多出 16 个 frag 寄存器和 8 个 ldg 寄存器。如果编译器分配到 152 个：
+
+```text
+152 × 256 = 38912 > 65536 / 2 → 每个 SM 只放得下 1 个 block，warp 数直接减半！
+```
+
+那样双缓冲带来的收益，可能会被 occupancy 减半抵消掉。解决办法是告诉编译器"我要求每个 SM 放 2 个 block"：
+
+```cpp
+__global__ void __launch_bounds__(256, 2)   // 每个 block 256 个线程，每个 SM 至少驻留 2 个 block
+gemm_v9(const float* A, const float* B, float* C, int M, int N, int K) { ... }
+```
+
+编译器就会尽量把寄存器压到 128 个以内。编译时加上 `-Xptxas -v` 可以检查结果：
+
+```bash
+nvcc -arch=sm_89 -Xptxas -v gemm.cu -o gemm
+# 找 gemm_v9 那一行：Used xxx registers, 0 bytes spill stores, 0 bytes spill loads
+```
+
+**spill 必须是 0。** spill 的意思是寄存器不够用，编译器把一部分变量挪到了 local memory（实际放在显存里，非常慢）。
+
+> 你笔记里有一点小偏差："Block Limit Warps = 6" 说明 4060 每个 SM 最多支持 48 个 warp，不是你笔记例子里写的 64 个。不同架构这个数不一样。
+
+---
+
+#### 下一步：写 V9
+
+建议你**先自己动手**，对照我第一轮回复里那份 `gemm_v9` 的骨架（prologue / main loop / 每轮一个 barrier 的结构），把 V8.5 改过去，再加上 `__launch_bounds__(256, 2)`。改完跑三件事：
+
+1. `-Xptxas -v`：寄存器 ≤ 128，spill = 0
+2. 直接跑 `./gemm`：看 TFLOPS
+3. 跑一遍这次的两条 ncu 命令，对比这几项：`long_scoreboard`、`short_scoreboard`、`barrier`、`No Eligible`、`Issued Warp Per Scheduler`
+
+如果卡住了（比如结果算错，或者不清楚哪个 buffer 该读、哪个该写），把代码贴给我，我们一步步排查。
+
+### GPU 发出 LDG 后不会停在那里，只有当用到的时候才会 stall
+
+**不会。** GPU 发出 LDG 之后不会停在那一行,只有在**第一次用到寄存器 `a`** 的时候才会停下来等。
+
+#### 机制:scoreboard(记分牌)
+
+LDG 是异步的:
+
+```text
+LDG R4, [地址]      ← 发射。硬件在记分牌上标记"R4 还没到货",然后这个 warp 继续往下走
+...                 ← 下面不依赖 R4 的指令,照常发射执行
+STS [..], R4        ← 要用 R4 了。记分牌显示还没到货,这个 warp 在这里 stall
+```
+
+这就是你笔记里的 **Long Scoreboard** 的含义:不是"发起 load 就等",而是"**用到还没回来的数据**时才等"。
+
+#### 对照你的代码
+
+```cpp
+float4 a = *reinterpret_cast<const float4*>(A + ...);   // ① 发射 LDG,不等
+A_tile_transposed[a_col + 0][a_row] = a.x;              // ② 第一次用 a,在这里等
+```
+
+①和②紧挨着,中间没有任何别的活可以做,所以 LDG 发出去后马上就卡在 STS 上,几百个周期的延迟完全暴露出来。
+
+之后你写 B 的那段 LDG 也一样,它要等 A 的 STS 过了之后才发出去。
+
+#### 这正是双缓冲要利用的点
+
+既然"发出去不等,用的时候才等",那就**把使用点推迟**,在发出和使用之间塞进大量不依赖它的计算:
+
+```cpp
+a_ldg = LDG(下一个 tile);        // 发出去,不等
+for k in 0..8: 64 条 FFMA        // 这 512 条 FFMA 不依赖 a_ldg,正常执行
+store_smem(a_ldg);               // 这时数据大概率已经到了,不用等
+```
+
+每个 warp 在这段时间里一直有 FFMA 可以发射,几百周期的延迟被计算盖住了。
+
+#### 两个补充
+
+- **同一个 warp 内的指令是顺序发射的**,不会乱序执行(GPU 没有 CPU 那种乱序)。但"顺序发射"不等于"顺序完成",LDG 发出后会在后台飞行。
+- **编译器也会帮你调整顺序**:它可能把 LDG 提前、把 STS 往后放。所以你在 V8.5 里看到的实际效果,取决于编译器是否已经这样做了,最终以 SASS 为准。
+
+### V9 我的实现
+
+| 双缓冲的哪部分                                               | 解决哪个 stall          | 原理                                                 |
+| ------------------------------------------------------------ | ----------------------- | ---------------------------------------------------- |
+| shared memory 双缓冲：本轮开头就发起下一个 tile 的 LDG，算完本轮再把它写进 shared memory | `long_scoreboard` 0.90  | 从发起读取到使用之间，隔了 512 条 FFMA，足够数据返回 |
+| 两个 shared memory buffer 轮流用                             | `barrier` 0.42          | 每轮 2 个 barrier 减为 1 个                          |
+| 寄存器 frag 双缓冲：算第 k 步时，同时预取第 k+1 步的 frag    | `short_scoreboard` 0.86 | 从读取到使用之间，隔了 64 条 FFMA                    |
+
+```text
+我们需要用两份 shared memory，按奇偶分，类似于滚动数组。
+比如一开始就把 A,B 加载在第 0 份 tile，然后发射 LDG，去读取下一个 k_offset 对应的数据。
+然后先对已经加载完的 tile 进行运算
+运算完了之后再把 LDG 得到的 register->第 1 份 tile
+同步后进行下一轮 k_offset
+然后下次去使用第 1 份 tile
+
+这样我们只需要一次 barrier
+对比之前，我们在 LDG STS 后需要一次，保证 shared_memory 都加载完了。
+在结束本轮 k_offset 后也要同步一次，保证可以进入下一轮，去覆盖新的 shared memory 了。
+```
+
+```cpp
+__global__ __launch_bounds__(256, 2) void gemm_v9(const float* A, const float* B, float* C, int M, int N, int K) {
+    __shared__ __align__(16) float A_tile_transposed[2][BK][BM], B_tile[2][BK][BN];
+    int tid = threadIdx.x;
+    int lane_id = tid % 32, warp_id = tid / 32;
+    int row_offset = BM * blockIdx.y, col_offset = BN * blockIdx.x;
+    int warp_row_offset = (warp_id / 2) * 32, warp_col_offset = (warp_id % 2) * 64;
+
+    // ===== 和 k_offset 无关的坐标：循环外只算一次 =====
+    // 搬运用：每个 thread 搬 A 的一个 float4、B 的一个 float4
+    int a_row = tid / 2,  a_col = (tid % 2) * 4;
+    int b_row = tid / 32, b_col = (tid % 32) * 4;
+    // 计算用：block 内坐标（已经加上了 warp 偏移）
+    int row_0 = (lane_id / 8) * 4 + warp_row_offset, row_1 = row_0 + 16;
+    int col_0 = (lane_id % 8) * 4 + warp_col_offset, col_1 = col_0 + 32;
+
+    float C_result[8][8] = {0};
+    float A_frag[8], B_frag[8];
+
+    // ---- global → shared ----
+    // 先发起 k_offset=0 的 LDG
+    float4 a,b;
+    a = *reinterpret_cast<const float4*>(A + (row_offset + a_row) * K + a_col);
+    A_tile_transposed[0][a_col + 0][a_row] = a.x;
+    A_tile_transposed[0][a_col + 1][a_row] = a.y;
+    A_tile_transposed[0][a_col + 2][a_row] = a.z;
+    A_tile_transposed[0][a_col + 3][a_row] = a.w;
+
+    b = *reinterpret_cast<const float4*>(B + (b_row) * N + col_offset + b_col);
+    *reinterpret_cast<float4*>(&B_tile[0][b_row][b_col]) = b;   // B 不用转置，直接整个 float4 写入
+    __syncthreads();
+    bool current_dim=0;
+    for (int k_offset = 0; k_offset < K; k_offset += BK) {
+        // ---- global → shared ----
+        // 先发起下一次 k_offset 的 LDG
+        // 以及注意判断是否还有下一次
+        if(k_offset+BK<K) {
+            a = *reinterpret_cast<const float4*>(A + (row_offset + a_row) * K + k_offset+BK + a_col);
+            b = *reinterpret_cast<const float4*>(B + (k_offset+BK + b_row) * N + col_offset + b_col);
+            // 我们不需要在这里 syncthreads，因为我们还不需要去让所有的 thread 正确覆盖 shared memory
+            // 因为这里只是发射 LDG
+        }
+
+        // ---- 计算：只剩 LDS + FFMA ----
+        #pragma unroll
+        for (int k = 0; k < BK; k++) {
+            float4 t;
+            t = *reinterpret_cast<const float4*>(&A_tile_transposed[current_dim][k][row_0]);
+            A_frag[0] = t.x; A_frag[1] = t.y; A_frag[2] = t.z; A_frag[3] = t.w;
+            t = *reinterpret_cast<const float4*>(&A_tile_transposed[current_dim][k][row_1]);
+            A_frag[4] = t.x; A_frag[5] = t.y; A_frag[6] = t.z; A_frag[7] = t.w;
+            t = *reinterpret_cast<const float4*>(&B_tile[current_dim][k][col_0]);
+            B_frag[0] = t.x; B_frag[1] = t.y; B_frag[2] = t.z; B_frag[3] = t.w;
+            t = *reinterpret_cast<const float4*>(&B_tile[current_dim][k][col_1]);
+            B_frag[4] = t.x; B_frag[5] = t.y; B_frag[6] = t.z; B_frag[7] = t.w;
+
+            #pragma unroll
+            for (int i = 0; i < 8; i++)
+                #pragma unroll
+                for (int j = 0; j < 8; j++)
+                    C_result[i][j] += A_frag[i] * B_frag[j];   // 64 条纯 FFMA
+        }
+        // 中间计算后，我们可以 STS 了
+        // 就是把 register 里的 data 存入 shared memory
+        // 这里我们要求所有的 thread 都要同步完成这步，才能进入下一个循环
+        // 不然 shared_memory 的轮次对不上；所以需要 syncthreads
+        if(k_offset+BK<K) {
+            current_dim^=1;
+            A_tile_transposed[current_dim][a_col + 0][a_row] = a.x;
+            A_tile_transposed[current_dim][a_col + 1][a_row] = a.y;
+            A_tile_transposed[current_dim][a_col + 2][a_row] = a.z;
+            A_tile_transposed[current_dim][a_col + 3][a_row] = a.w;
+            *reinterpret_cast<float4*>(&B_tile[current_dim][b_row][b_col]) = b;
+            
+        }__syncthreads();
+    }
+
+    // ---- 写回：边界检查只放在这里 ----
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int r  = row_offset + (i < 4 ? row_0 + i : row_1 + (i - 4));   // 第 i 个 frag 行对应的全局行
+        int c0 = col_offset + col_0;
+        int c1 = col_offset + col_1;
+        if (r < M) {
+            if (c0 + 3 < N)
+                *reinterpret_cast<float4*>(&C[r * N + c0]) =
+                    make_float4(C_result[i][0], C_result[i][1], C_result[i][2], C_result[i][3]);
+            if (c1 + 3 < N)
+                *reinterpret_cast<float4*>(&C[r * N + c1]) =
+                    make_float4(C_result[i][4], C_result[i][5], C_result[i][6], C_result[i][7]);
+        }
+    }
+}
+```
+
+## V10
+
+### 分析 stall 的时候只看不含 pipe 的主项
+
+V9 是 **0 spill、128 个寄存器**，launch_bounds 正好把它压在上限内 ✓。这份编译输出里还有一个更值得看的地方。
+
+### 一个意外发现：V3～V8 都用了 229～255 个寄存器
+
+```text
+V8：253 × 256 线程 = 64768  →  每个 SM 只放得下 1 个 block（8 个 warp，occupancy 17%）
+V8.5：127 × 256 线程 = 32512 →  每个 SM 能放 2 个 block（16 个 warp，33%）
+```
+
+内层循环里的 `if` 和 `real_row/real_col` 计算，不光多占了发射槽，**还吃掉了一大堆寄存器**。V8.5 能变快，有一部分原因是 warp 数翻倍了。
+👉 以后每个版本都看一下 `-Xptxas -v`，这一行就能告诉你寄存器数，以及它会把 occupancy 限制到多少。
+
+另外，**不挂 ncu 的 TFLOPS 你还没发**，记得跑 3 次 `./gemm` 补上。
+
+---
+
+### 进入 V10：cp.async
+
+#### 1. 普通加载为什么必须经过寄存器？
+
+你的 V9 里，一个数据从 global memory 进到 shared memory 要走这条路：
+
+```text
+global ──LDG──► 寄存器 a/b（8 个寄存器一直被占着，直到 STS 执行）──STS──► shared memory
+```
+
+GPU 的普通指令只能"读到寄存器"或者"从寄存器写出去"，没有一条指令能直接在 global 和 shared 之间搬数据。所以：
+- 每个线程要一直占着 `a`、`b` 这 8 个寄存器；
+- 每个数据要多执行一条 STS 指令。
+
+#### 2. cp.async 做了什么
+
+Ampere（sm_80）以后的 GPU 有了专门的拷贝通道，你的 4060（sm_89）也支持：
+
+```text
+global ──cp.async──► shared memory   （不经过寄存器，而且是异步的：指令发出后线程马上继续往下执行）
+```
+
+就像寄快递：普通加载是你自己去仓库扛回来、再放到货架上；cp.async 是下单让快递直接送到货架，你下完单就可以回去干活。
+
+#### 3. 三个操作
+
+| 操作 | PTX                                                   | 含义                                              |
+| ---- | ----------------------------------------------------- | ------------------------------------------------- |
+| 发起 | `cp.async.ca/cg.shared.global [smem], [gmem], 字节数` | 下单（快递开始送）                                |
+| 提交 | `cp.async.commit_group`                               | 把到目前为止下的单打包成"一组"                    |
+| 等待 | `cp.async.wait_group N`                               | 等到**最多还剩 N 组没送到**为止；N=0 表示全部送到 |
+
+`wait_group` 只保证**自己这个线程**的拷贝完成了，所以后面还要加 `__syncthreads()`，才能保证**所有线程**的数据都到齐了。
+
+#### 4. ⚠️ 坑：cp.async 不能转置
+
+cp.async 每次只能搬**连续的** 4、8 或 16 字节，原样放进 shared memory。你的 A 是**转置**存储的（一个 float4 拆成 4 个数，分别放到 4 行）：
+
+- **B**：不用转置 → 1 条 16 字节的 cp.async（`.cg`，绕过 L1，只能是 16 字节）
+- **A**：要转置 → 4 条 4 字节的 cp.async（`.ca`），每条搬 1 个 float 到对应的那一行
+
+#### 5. 代码（在 V9 上改）
+
+```cpp
+// ---- cp.async 小工具 ----
+__device__ __forceinline__ void cp_async_4(void* smem, const void* gmem) {
+    unsigned s = (unsigned)__cvta_generic_to_shared(smem);   // 把普通指针转成 shared memory 地址
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(s), "l"(gmem));
+}
+__device__ __forceinline__ void cp_async_16(void* smem, const void* gmem) {
+    unsigned s = (unsigned)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(gmem));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
+
+__global__ __launch_bounds__(256, 2) void gemm_v10(const float* A, const float* B, float* C, int M, int N, int K) {
+    __shared__ __align__(16) float As[2][BK][BM], Bs[2][BK][BN];
+    // ...坐标计算和 V9 完全一样（tid, a_row, a_col, b_row, b_col, row_0, row_1, col_0, col_1）...
+
+    const float* A_ptr = A + (row_offset + a_row) * K + a_col;   // 加上 k_offset 就是本轮要搬的位置
+    const float* B_ptr = B + b_row * N + col_offset + b_col;
+
+    // 发起"把第 k_offset 个 tile 搬进 stage 号 buffer"
+    auto load_tile = [&](int stage, int k_offset) {
+        const float* a_src = A_ptr + k_offset;
+        cp_async_4(&As[stage][a_col + 0][a_row], a_src + 0);   // 转置：4 个 float 分别放到 4 行
+        cp_async_4(&As[stage][a_col + 1][a_row], a_src + 1);
+        cp_async_4(&As[stage][a_col + 2][a_row], a_src + 2);
+        cp_async_4(&As[stage][a_col + 3][a_row], a_src + 3);
+        cp_async_16(&Bs[stage][b_row][b_col], B_ptr + k_offset * N);
+        cp_async_commit();
+    };
+
+    float C_result[8][8] = {0};
+    float A_frag[8], B_frag[8];
+
+    // ---- Prologue：搬第 0 个 tile，等它到齐 ----
+    load_tile(0, 0);
+    cp_async_wait_all();
+    __syncthreads();
+
+    int stage = 0;
+    for (int k_offset = 0; k_offset < K; k_offset += BK) {
+        // ① 下单：下一个 tile 直接送进另一个 buffer（不占寄存器，也不用等）
+        if (k_offset + BK < K) load_tile(stage ^ 1, k_offset + BK);
+
+        // ② 计算当前 buffer（和 V9 一样，把 current_dim 换成 stage）
+        #pragma unroll
+        for (int k = 0; k < BK; k++) { /* 读 As[stage]/Bs[stage] 到 frag，64 条 FFMA */ }
+
+        // ③ 等快递送到 + 等所有线程都算完
+        cp_async_wait_all();
+        __syncthreads();
+        stage ^= 1;
+    }
+    // ---- 写回：和 V9 一样 ----
+}
+```
+
+**为什么 ① 可以在计算之前就往 `stage^1` 里写？** 和 V9 的道理一样：`stage^1` 是上一轮读过的 buffer，上一轮末尾的 `__syncthreads` 已经保证大家都读完了。
+
+和 V9 对比：
+- 没有 `float4 a, b`，**省了 8 个寄存器**；
+- 没有手写的 STS，**每轮少了 5 条指令**；
+- 数据写入 shared memory 由硬件在后台完成，不需要你在计算之后再停下来做 STS。
+
+#### 6. 预期（先给你打个预防针）
+
+只有 2 级流水时，**V10 比 V9 快不了多少，甚至可能持平**。因为 V9 的 long_scoreboard 已经降到 0.02，没什么可省的了。它的真正价值是：
+
+1. **省出寄存器** → 下一步 V11 可以放下 frag 双缓冲（专门对付 short_scoreboard 0.27），而不会被挤到每个 SM 只能放 1 个 block；
+2. 想做 3 级流水线时，只需要把 buffer 改成 `[3]`、把等待改成 `wait_group 1`，用普通加载就很难这样做。
+
+#### 验收清单
+
+1. `-Xptxas -v`：寄存器应该 < 128（看降了多少），0 spill
+2. 结果 PASSED
+3. 不挂 ncu 跑 3 次，看 TFLOPS
+4. ncu 看 short_scoreboard、mio_throttle（cp.async 走的是 MIO 通道，这一项可能会上升）以及 Issued Warp Per Scheduler
+
+📝 寄存器的发现和 cp.async 的要点已经写进 [ai_infra_notes.md](file:///C:/Users/FxorG/.gemini/antigravity/scratch/ai-infra-learning/ai_infra_notes.md)（4.11、4.12 两节）。
+
+## V10b
+
+Edited ai_infra_notes.md
+
+V10 的代码逻辑是对的（结果 PASSED，同步顺序也没问题），但**它确实比 V9 慢**。我上次的预期被推翻了，下面来分析原因，这本身就是一次很好的练习。
+
+### 一、先确认：是真的变慢，还是测量波动？
+
+你三次不挂 ncu 的结果分别是 48.3%、46.6%、41.0%，越跑越慢，这是笔记本 GPU **发热降频**的典型表现，所以单看 TFLOPS 不可靠。
+但 ncu 的指标不受频率影响：**Issued Warp Per Scheduler 从 0.77 降到 0.60**，说明 V10 是真的变慢了。
+
+| 指标                    | V9   | V10                   |
+| ----------------------- | ---- | --------------------- |
+| Issued Warp / Scheduler | 0.77 | **0.60**              |
+| 寄存器                  | 128  | 127（只省了 1 个）    |
+| **mio_throttle**        | 0.11 | **1.53** ← 最大的问题 |
+| barrier                 | 0.41 | 0.73                  |
+| short_scoreboard        | 0.27 | 0.78                  |
+| dispatch_stall          | 0.74 | 0.43                  |
+
+### 二、为什么？三个现象，一个根源
+
+**新名词 MIO**：SM 里负责 shared memory 访问、cp.async 等"内存类指令"的那条通道和指令队列。**mio_throttle** 的意思是这条队列满了，新的内存类指令要排队才能发射。
+
+根源出在 A 的转置上：
+
+```text
+V9：每个线程每轮 = 1 条 LDG.128（A）+ 1 条 LDG.128（B）+ 4 条 STS.32 + 1 条 STS.128
+V10：每个线程每轮 = 4 条 cp.async 4 字节（A）+ 1 条 cp.async 16 字节（B）
+```
+
+问题在于：**cp.async 和你读 frag 的 LDS 走的是同一条 MIO 通道**。
+- 每条 4 字节的 cp.async 只搬 4 字节，效率很低。硬件要为每个线程单独处理 global 读取和 shared memory 写入（还带着 2 路 bank conflict），把队列堵住了（mio_throttle 1.53）；
+- 读 frag 的 LDS 只能跟在后面排队，数据来得更晚（short_scoreboard 0.27 → 0.78）；
+- 有的 warp 被堵得久，有的堵得短，到 barrier 时快慢不齐，先到的就得等（barrier 0.41 → 0.73）。
+
+另外，**寄存器几乎没省下来**：`a`、`b` 没了，但每条 cp.async 都要用 shared memory 地址和 global 地址，这些又占了寄存器。所以"省寄存器给 frag 双缓冲用"这个目标也没实现。
+
+> **教训：cp.async 适合做 16 字节、连续、不需要变换的拷贝。** 一旦需要转置这类重新排列，它就会退化成很多条 4 字节的小拷贝，反而不如普通加载。
+
+### 三、你的代码里有一个可以改进的小地方
+
+```cpp
+if(k_offset+BK<K) { stage^=1; cp_async_wait_all(); }
+__syncthreads();
+```
+这样写没错。不过像这种"下单之后，到用之前才等"的写法，只有在**3 级流水**里配合 `wait_group 1` 才能发挥作用。2 级流水时它和 V9 本质上一样，所以本来就别指望 2 级 cp.async 有多大收益。
+
+### 四、下一步：V10b，A 和 B 分开处理
+
+既然问题只出在 A 上，那就**各用最合适的方式**：
+- **A**（需要转置）→ 继续用 V9 的方法：LDG.128 读到寄存器，再用 STS 转置写入；
+- **B**（不需要转置）→ 用 1 条 16 字节的 cp.async，这正是 cp.async 最擅长的场景。
+
+```cpp
+// prologue
+float4 a = *reinterpret_cast<const float4*>(A_ptr);
+cp_async_16(&B_tile[0][b_row][b_col], B_ptr);
+cp_async_commit();
+As[0][a_col+0][a_row] = a.x;  /* ... y, z, w 同理 */
+cp_async_wait_all();
+__syncthreads();
+
+for (int k_offset = 0; k_offset < K; k_offset += BK) {
+    bool has_next = k_offset + BK < K;
+    if (has_next) {
+        a = *reinterpret_cast<const float4*>(A_ptr + k_offset + BK);        // A：普通 LDG
+        cp_async_16(&B_tile[stage ^ 1][b_row][b_col], B_ptr + (k_offset + BK) * N);  // B：cp.async
+        cp_async_commit();
+    }
+    /* 计算 stage，和 V9 一样 */
+    if (has_next) {
+        As[stage ^ 1][a_col+0][a_row] = a.x;  /* ... y, z, w */
+        cp_async_wait_all();
+    }
+    __syncthreads();
+    stage ^= 1;
+}
+```
+
+**先说清楚预期**：V10b 大概率**和 V9 差不多，最多略快一点**，因为 B 那一路本来就不是瓶颈。做这一步主要是为了用实验确认上面的分析：如果 mio_throttle 回到 0.1 左右，就说明问题确实出在 4 字节的 cp.async 上。
+
+**要真正提速**，回到 V9 剩下的两个大头：dispatch_stall 0.74 和 barrier 0.41。比较值得试的有：
+1. **BK = 16**：K 循环轮数减半，barrier 次数也减半，而且每轮的计算量翻倍，更能掩盖延迟。代价是 shared memory 翻倍（32KB，每个 SM 仍然放得下 2 个 block），A、B 每个线程每轮各要搬 2 个 float4；
+2. **frag 双缓冲**：V9 的寄存器已经满了，可以试试在 V9 上直接加，然后看 `-Xptxas -v`。如果出现 spill，就放弃这条路。
+
+### 五、测量建议（笔记本必看）
+
+现在每次只能测一个 kernel，前后两次运行之间温度不一样，对比起来不公平。建议改一下 main，让它**在同一次运行里依次测 V8.5、V9、V10**，每个 kernel 都先 warmup 再计时，这样对比才公平。另外，跑之前先接上电源，并把 Windows 的电源模式设为"最佳性能"。
+
+📝 V10 变慢的分析已经写进 [ai_infra_notes.md](file:///C:/Users/FxorG/.gemini/antigravity/scratch/ai-infra-learning/ai_infra_notes.md) 的 4.13 节。
+
+## V11
+
+收到！你的笔记里这套讲法确实很舒服：**先对准 NCU 指标定目标 → 画时间线讲清楚底层机制 → 提前预警坑点 → 给清晰代码和预期 → 最后用验收清单闭环**。下面我就完全按这个节奏带你做 **V11：寄存器 `frag` 双缓冲**。
+
+---
+
+### 一、为什么要写 V11？先看目标指标
+
+回到我们目前最强的基线 **V9**（发射率 `0.77`），把它的真实损失再摊开看一眼：
+
+| stall                  |  V9 周期 | 谁来解决                            |
+| ---------------------- | -------: | ----------------------------------- |
+| `long_scoreboard`      | **0.02** | V9 的 smem 双缓冲已经解决 ✓         |
+| `dispatch_stall`       |     0.74 | 第十八章（SASS 级细节），后面处理   |
+| `barrier`              |     0.41 | 后面靠 `BK=16` 砍一半               |
+| **`short_scoreboard`** | **0.27** | **V11（寄存器 frag 双缓冲）的目标** |
+
+还记得 V9 为什么能把 `long_scoreboard` 从 `0.90` 干到 `0.02` 吗？
+利用的是 **Scoreboard（记分牌）机制**：指令发出去不会立刻停住，**第一次用到结果寄存器时才会 stall**。
+
+`LDS`（读 shared memory）和 `LDG`（读 global memory）其实一模一样，只是延迟更短（大约 **20～30 个周期**，所以记在 **Short** Scoreboard 上）：
+
+```text
+V9 现在的内层循环（k = 0..7）：
+[LDS 读 k=0 的 frag] ─► [马上 FFMA 用 k=0]   ← 刚发完 LDS 就用，撞上 ~25 周期延迟 → short_scoreboard！
+[LDS 读 k=1 的 frag] ─► [马上 FFMA 用 k=1]   ← 又撞一次！
+...（每轮 k 都撞一次）
+```
+
+**V11 的思路：把 V9 在 global → smem 玩过的双缓冲，原封不动搬到 smem → 寄存器这一层。**
+
+---
+
+### 二、V11 的流水线长什么样？
+
+开两套寄存器缓冲区：`A_frag[2][8]`、`B_frag[2][8]`，用 `0` 和 `1` 轮流交替：
+
+```text
+进入 k 循环前（Prologue）：
+  LDS 预取 k=0 ──► 放进 frag[0]
+
+k = 0：
+  先发起 LDS 预取 k=1 ──► 放进 frag[1]   （发出去不等！）
+  用 frag[0] 做 64 条 FFMA               （这 64 条 FFMA 不依赖 frag[1]，把 k=1 的 ~25 周期延迟彻底盖掉！）
+
+k = 1：
+  先发起 LDS 预取 k=2 ──► 放进 frag[0]
+  用 frag[1] 做 64 条 FFMA               （k=1 的数据早就到齐了，零等待！）
+...
+k = 7（最后一轮）：
+  不再预取
+  用 frag[1] 做 64 条 FFMA
+```
+
+对比一下时间线：
+- **V9**：8 步 `k`，每一步都是 `LDS` 后紧跟 `FFMA`，撞 8 次 `short_scoreboard`。
+- **V11**：`k = 1..7` 这 7 步的 `LDS` 和使用之间，都隔了整整 **64 条 FFMA**，延迟被完全盖住；只剩 `k = 0` 开头那一次轻微等待。
+
+---
+
+### 三、⚠️ 动手前必须知道的坑：128 寄存器的悬崖
+
+这是 V11 最刺激、也最值得观察的地方。我们先手算一下 V11 每个线程需要多少个寄存器：
+
+| 变量                                                |     占用寄存器数 |
+| --------------------------------------------------- | ---------------: |
+| `C_result[8][8]`                                    |               64 |
+| `A_frag[2][8]` + `B_frag[2][8]`（比 V9 多了 16 个） |               32 |
+| `float4 a, b`（下个 tile 的 LDG 缓冲）              |                8 |
+| **纯数据合计**                                      |          **104** |
+| 留给地址、循环变量、临时变量的余量                  | `128 - 104 = 24` |
+
+V9 已经正好用满 **128 个寄存器**了，现在多出 16 个，只剩 24 个给地址计算，**非常贴近上限**。加上 `__launch_bounds__(256, 2)` 后，编译器会被强行限制在 ≤ 128 个寄存器，结果只有两种可能：
+1. **最好情况**：编译器通过复用地址寄存器，正好压进 128 个，且 **`0 bytes spill`** ✓；
+2. **踩坑情况**：压不进去，触发 **register spill**（把部分变量溢出到 local memory / 显存），那性能就会立刻暴跌。
+
+**所以编译完第一时间必须看 `-Xptxas -v` 的 spill！**
+
+---
+
+### 四、代码（基于 V9 改动）
+
+相比 V9，**外层框架（smem 双缓冲、LDG/STS、1 个 barrier、写回 C）一行都不用改**，只改两处：
+1. `A_frag[8], B_frag[8]` → `A_frag[2][8], B_frag[2][8]`；
+2. 把 `for (int k = 0; k < BK; k++)` 改成“先预取 `k=0`，循环内先预取 `k+1` 再算 `k`”。
+
+完整 `gemm_v11`（顺手把 V9 里的 `bool current_dim` 也规范成了 `int stage`）：
+
+```cpp
+__global__ __launch_bounds__(256, 2) void gemm_v11(const float* A, const float* B, float* C, int M, int N, int K) {
+    __shared__ __align__(16) float A_tile_transposed[2][BK][BM], B_tile[2][BK][BN];
+    int tid = threadIdx.x;
+    int lane_id = tid % 32, warp_id = tid / 32;
+    int row_offset = BM * blockIdx.y, col_offset = BN * blockIdx.x;
+    int warp_row_offset = (warp_id / 2) * 32, warp_col_offset = (warp_id % 2) * 64;
+
+    int a_row = tid / 2,  a_col = (tid % 2) * 4;
+    int b_row = tid / 32, b_col = (tid % 32) * 4;
+    int row_0 = (lane_id / 8) * 4 + warp_row_offset, row_1 = row_0 + 16;
+    int col_0 = (lane_id % 8) * 4 + warp_col_offset, col_1 = col_0 + 32;
+
+    float C_result[8][8] = {0};
+    // ===== 改动 1：frag 变成双缓冲 =====
+    float A_frag[2][8], B_frag[2][8];
+
+    // 小工具：从 smem_buf 的第 k 步，用 float4 读进第 reg_buf 套 frag 寄存器
+    auto load_frag = [&](int smem_buf, int k, int reg_buf) {
+        float4 t;
+        t = *reinterpret_cast<const float4*>(&A_tile_transposed[smem_buf][k][row_0]);
+        A_frag[reg_buf][0] = t.x; A_frag[reg_buf][1] = t.y; A_frag[reg_buf][2] = t.z; A_frag[reg_buf][3] = t.w;
+        t = *reinterpret_cast<const float4*>(&A_tile_transposed[smem_buf][k][row_1]);
+        A_frag[reg_buf][4] = t.x; A_frag[reg_buf][5] = t.y; A_frag[reg_buf][6] = t.z; A_frag[reg_buf][7] = t.w;
+        t = *reinterpret_cast<const float4*>(&B_tile[smem_buf][k][col_0]);
+        B_frag[reg_buf][0] = t.x; B_frag[reg_buf][1] = t.y; B_frag[reg_buf][2] = t.z; B_frag[reg_buf][3] = t.w;
+        t = *reinterpret_cast<const float4*>(&B_tile[smem_buf][k][col_1]);
+        B_frag[reg_buf][4] = t.x; B_frag[reg_buf][5] = t.y; B_frag[reg_buf][6] = t.z; B_frag[reg_buf][7] = t.w;
+    };
+
+    // ---- Prologue：加载第 0 个 tile 到 stage 0（和 V9 一样） ----
+    float4 a, b;
+    a = *reinterpret_cast<const float4*>(A + (row_offset + a_row) * K + a_col);
+    A_tile_transposed[0][a_col + 0][a_row] = a.x;
+    A_tile_transposed[0][a_col + 1][a_row] = a.y;
+    A_tile_transposed[0][a_col + 2][a_row] = a.z;
+    A_tile_transposed[0][a_col + 3][a_row] = a.w;
+
+    b = *reinterpret_cast<const float4*>(B + b_row * N + col_offset + b_col);
+    *reinterpret_cast<float4*>(&B_tile[0][b_row][b_col]) = b;
+    __syncthreads();
+
+    int stage = 0;
+    for (int k_offset = 0; k_offset < K; k_offset += BK) {
+        bool has_next = (k_offset + BK < K);
+        if (has_next) {
+            a = *reinterpret_cast<const float4*>(A + (row_offset + a_row) * K + k_offset + BK + a_col);
+            b = *reinterpret_cast<const float4*>(B + (k_offset + BK + b_row) * N + col_offset + b_col);
+        }
+
+        // ===== 改动 2：frag 双缓冲计算 =====
+        // 先预取本轮 tile 的第 0 步 frag 到 reg_buf 0
+        load_frag(stage, 0, 0);
+
+        #pragma unroll
+        for (int k = 0; k < BK; k++) {
+            int cur = k & 1;
+            int nxt = cur ^ 1;
+
+            // 先发起下一步 (k+1) 的 LDS（异步，发出去不等）
+            if (k + 1 < BK) {
+                load_frag(stage, k + 1, nxt);
+            }
+
+            // 用当前 (k) 的 frag 做 64 条 FFMA，顺便盖掉 k+1 的 LDS 延迟
+            #pragma unroll
+            for (int i = 0; i < 8; i++)
+                #pragma unroll
+                for (int j = 0; j < 8; j++)
+                    C_result[i][j] += A_frag[cur][i] * B_frag[cur][j];
+        }
+
+        // 算完再把下一个 tile 写入另一块 shared memory
+        if (has_next) {
+            int next_stage = stage ^ 1;
+            A_tile_transposed[next_stage][a_col + 0][a_row] = a.x;
+            A_tile_transposed[next_stage][a_col + 1][a_row] = a.y;
+            A_tile_transposed[next_stage][a_col + 2][a_row] = a.z;
+            A_tile_transposed[next_stage][a_col + 3][a_row] = a.w;
+            *reinterpret_cast<float4*>(&B_tile[next_stage][b_row][b_col]) = b;
+        }
+        __syncthreads();
+        stage ^= 1;
+    }
+
+    // ---- 写回 C（和 V9 完全一样） ----
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int r  = row_offset + (i < 4 ? row_0 + i : row_1 + (i - 4));
+        int c0 = col_offset + col_0;
+        int c1 = col_offset + col_1;
+        if (r < M) {
+            if (c0 + 3 < N)
+                *reinterpret_cast<float4*>(&C[r * N + c0]) =
+                    make_float4(C_result[i][0], C_result[i][1], C_result[i][2], C_result[i][3]);
+            if (c1 + 3 < N)
+                *reinterpret_cast<float4*>(&C[r * N + c1]) =
+                    make_float4(C_result[i][4], C_result[i][5], C_result[i][6], C_result[i][7]);
+        }
+    }
+}
+```
+
+> 顺便留一个小伏笔：你注意到没有，`k = 0` 的那次 `load_frag` 还是在 `k_offset` 循环里现取现用的。如果这一版 **0 spill 且有效**，后面还可以把它再往前挪一步（跨 tile 预取，连 `k = 0` 也盖住）；先用这个干净版本测出基线最稳妥。
+
+---
+
+### 五、先说清楚预期（打预防针）
+
+用 V9 的数据估算一下：
+- V9 的 `short_scoreboard` 本来就只有 **0.27**（因为编译器在 V9 里可能已经自动帮你把一部分 LDS 提前排程了）。
+- **如果 0 spill**：`short_scoreboard` 预计降到 **0.10 以下**，总周期从 `5.03` 降到约 `4.85`，发射率预计从 **`0.77` → `0.79～0.81`**（提速约 3%～5%，属于稳步抠细节的阶段）。
+- **如果出现 spill**：不用慌，说明 128 寄存器确实塞不下 32 个 frag，那我们就有了一个明确的硬件边界结论，可以直接放弃双 frag（或者只对 A 或 B 做单边预取），转去打更大的鱼 **`BK = 16`（砍一半 barrier）**。
+
+---
+
+### 六、验收清单
+
+1. **看寄存器和 spill**（最重要）：
+   ```bash
+   nvcc -arch=sm_89 -Xptxas -v gemm.cu -o gemm
+   ```
+   盯住 `gemm_v11` 那两行：`Used <= 128 registers`，且 `0 bytes spill stores, 0 bytes spill loads`。
+2. **正确性 + 实测性能**：不挂 ncu 跑 3 次 `./gemm`（最好顺便把 `#define GEMM_KERNEL` 切回 `gemm_v9` 紧跟着跑 3 次，同温对比才公平）。
+3. **跑两条 NCU 命令**（把 `--kernel-name` 改成 `gemm_v11`），重点对比 V9 和 V11 的：
+   - `short_scoreboard`
+   - `dispatch_stall`
+   - `Issued Warp Per Scheduler`
+   - `No Eligible`
+
+跑完把输出贴给我，我们一起看编译器有没有顶住这 16 个额外寄存器！
+
+## V11 爆炸了！没加循环展开！
+
+先道个歉，以后我**绝不直接贴完整代码**，只给思路、关键坑点或极简框架，让你自己动手实现。我已经把这条偏好写进 [ai_infra_notes.md](file:///c:/Users/FxorG/.gemini/antigravity/scratch/ai-infra-learning/ai_infra_notes.md) 的顶部说明里，以后换模型也不会忘。
+
+---
+
+### 破案：为什么 V11 暴跌到 1.7 TFLOPS？
+
+你这次自己踩出了一个 **CUDA 性能调优里最经典的“隐形炸弹”**，而且证据就明明白白写在 `-Xptxas -v` 的输出里：
+
+```text
+Function properties for _Z8gemm_v11PKfS0_Pfiii
+    128 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+```
+
+注意看那个 **`128 bytes stack frame`**！之前 V1～V10b 全都是 `0 bytes stack frame`，唯独 V11 突然多出了 **128 字节的栈帧**。
+
+算一下这 128 字节刚好是谁：
+- `A_frag[2][8]` = 16 个 float = **64 bytes**
+- `B_frag[2][8]` = 16 个 float = **64 bytes**
+- 加起来正好 **128 bytes**！
+
+**你的 `A_frag` 和 `B_frag` 压根没放进寄存器，被编译器整整齐齐扔进了 Local Memory（物理上走的是 L1 / 显存）！**
+
+---
+
+### 为什么 `spill = 0`，它们还是掉进了 Local Memory？
+
+罪魁祸首就藏在你 `gemm_v11` 的这一行：
+
+```cpp
+for (int k = 0; k < BK; k++) {   // ← 少了 #pragma unroll！
+    ...
+    C_result[i][j] += A_frag[k_stage][i] * B_frag[k_stage][j];
+```
+
+因果链条非常清晰：
+1. **GPU 寄存器是不支持动态下标的**：在 SASS 指令里，寄存器编号（`R0`～`R127`）必须写死在指令编码里，硬件没法执行 `R[k_stage]` 这种“运行期才知道读哪个寄存器”的指令。
+2. 你的 `k` 循环**漏了 `#pragma unroll`**，编译器没有把它展开，于是在编译期它不知道 `k_stage` 是 `0` 还是 `1`。
+3. 既然 `A_frag[k_stage][i]` 的下标在编译期不确定，编译器**别无选择**，只能从一开始就把整个 `A_frag[2][8]` 和 `B_frag[2][8]` 分配到 **Local Memory（stack frame）** 里。
+   - 因为它从头到尾都没进过寄存器，所以不算“寄存器不够溢出来”，`spill stores / loads` 显示的还是 **0**——特别具有迷惑性！
+4. 于是你在最内层 64 条 FFMA 里，每次用 `A_frag` / `B_frag` 都要发 `LDL`（Load from Local memory）去读显存/L1：
+   - **`lg_throttle = 6.28`**（Local/Global 访存队列彻底堵死）
+   - **`mio_throttle = 5.04`**（LSU/MIO 通道爆满）
+   - **`long_scoreboard = 4.52`**（疯狂等 local memory 返回）
+   - **`No Eligible = 81.78%`**，发射率跌到 `0.18`！
+
+---
+
+### 怎么改？（两点提示，交给你自己动手）
+
+1. **核心修复**：给 `for (int k = 0; k < BK; k++)` 加上 **`#pragma unroll`**。循环展开后，每一轮的 `k_stage` 在编译期就变成了写死的常量 `0` 或 `1`，`A_frag` 和 `B_frag` 就能稳稳留在寄存器里。
+2. **顺手优化一个小地方**：你现在用了 `float4 ta0, ta1, tb0, tb1` 中转，等 64 条 FFMA 算完再拷进 `A_frag[k_stage ^ 1]`。其实没必要多这一层中转——循环开头发起下一次 `LDS` 时，可以直接解包写进 `A_frag[k_stage ^ 1]` 和 `B_frag[k_stage ^ 1]`，算完 64 条 FFMA 只需要做一句 `k_stage ^= 1;` 就行，代码更短也更省寄存器压力。
+
+改完后重新编译，第一步先盯死 `-Xptxas -v` 的这一行：
+- **必须同时看到 `0 bytes stack frame` 和 `0 bytes spill`**（或者看看有没有触发真正的 spill）！
+
+笔记 4.15 节已经把这次 `stack frame` 陷阱记好了。你改完跑一轮，把 `-Xptxas -v`、TFLOPS 和 NCU 结果贴给我！
+
+## V11 升级
+
+Searched caomaolufei.github.io for "4.1 CUDA GEMM算子性能优化" "SASS 级优化" 目录 章节
+Searched caomaolufei.github.io for "41-cuda-gemm算子性能优化" "寄存器调度" OR "L2" OR "cuBLAS" OR "Swizzle"
+Searched caomaolufei.github.io for "11. SASS 级优化与寄存器调度" OR "寄存器 bank" OR "reuse" OR "蛇形" OR "Z字形" gemm
+
+我对照着 **AIInfraGuide《4.1 CUDA GEMM 算子性能优化》** 的 12 节目录，先把你现在的进度标出来——你其实已经快通关了！
+
+---
+
+### 一、进度对齐：你已经走完 10/12
+
+| 教程章节                                    | 对应你的版本            | 状态                             |
+| ------------------------------------------- | ----------------------- | -------------------------------- |
+| 1～3. 背景、性能分析、朴素 GEMM             | V1                      | ✅ 已掌握                         |
+| 4～6. Block / Thread / Warp Tiling          | V2 / V3 / V4            | ✅ 已掌握                         |
+| 7. 向量化访存 `float4`                      | V5 / V6 / V7            | ✅ 已掌握                         |
+| 8. Bank Conflict 消除                       | V8 / V8.5               | ✅ 已掌握                         |
+| 9. 双缓冲与流水线                           | V9（smem）+ V11（frag） | ✅ 已掌握（发射率已破 0.80）      |
+| 10. Ampere 异步拷贝 `cp.async`              | V10 / V10b              | ✅ 已掌握（并实测验证了转置的坑） |
+| **11. SASS 级优化与寄存器调度**             | **👉 你现在正好在这里**  | **本节要学**                     |
+| 12. 实战参数选择与调优指南（+ 对标 cuBLAS） | 下一节                  | 待学                             |
+
+---
+
+### 二、第 11 节到底在讲什么？（用你 V11 的实测数据来懂）
+
+先看你刚才 V11 的 NCU 数据：
+- `long_scoreboard = 0.01`（几乎不等显存了）
+- `short_scoreboard = 0.28`（等 shared memory 也很少了）
+- **但 `dispatch_stall` 还有 `0.54`——它是你 V11 现在最大的单一项损失！**
+
+“数据都已经在寄存器里了，为什么指令还会被卡在分发（dispatch）环节发不出去？”
+第 11 节讲的就是 **寄存器这一层看不见的硬件细节**，核心就三个概念：
+
+#### 1. 寄存器也有 Bank Conflict（类比你学过的 Shared Memory Bank）
+你还记得 Shared Memory 有 32 个 Bank，同一个周期访问同一个 Bank 的不同地址会冲突。
+**GPU 的寄存器文件（Register File）其实也分 Bank**（现代架构通常是 2～4 个 Bank，按寄存器编号取模划分）。
+
+看一条 `FFMA` 指令：
+```text
+FFMA  Rd, Ra, Rb, Rc      // C[i][j] = A[i] * B[j] + C[i][j]
+```
+这一条指令**同一个周期要同时读 3 个源寄存器**（`Ra`、`Rb`、`Rc`）。
+如果编译器不小心把 `Ra` 和 `Rb` 分配到了**同一个寄存器 Bank** 里，硬件一个周期只能从一个 Bank 读一个数，就只能多等一个周期分两次读 → NCU 里就会记成 **`dispatch_stall`**！
+
+#### 2. Operand Reuse Cache（操作数复用缓存，SASS 里的 `.reuse`）
+
+硬件为了救这个场，在寄存器堆和计算单元之间加了一个极小的缓存（Reuse Cache）。
+- 当连续几条 `FFMA` 反复用**同一个寄存器**时（比如算 `C[0][0..7]` 时，8 条指令全都要读 `A_frag[0]`），编译器会在第一条 `FFMA` 的 `Ra` 后面打上一个 **`.reuse`** 标记。
+- 后面的指令就直接从 Reuse Cache 里白嫖 `A_frag[0]`，**不用再去抢寄存器 Bank 的读端口**，也就不会触发寄存器 Bank Conflict！
+
+#### 3. 指令排布与交错（Instruction Scheduling）
+即便 C++ 逻辑完全一样，**循环写法不同、寄存器生命周期不同**，编译器排出来的 SASS 指令顺序（`LDS` 插在哪两条 `FFMA` 之间、哪些寄存器打上了 `.reuse`）可能差很远。
+这也是为什么你刚才 V11 只是拆成了两套 `frag` 寄存器，意外把 `dispatch_stall` 从 `0.74` 降到了 `0.54`。
+
+---
+
+### 三、对照你的 `gemm_v11` 代码：哪几个地方可以进一步优化？
+
+先给你一个**5 分钟的“开天眼”实操**（不改代码，先看现状）：
+用你笔记 4.1 节记过的命令，把你现在 V11 的 SASS 导出来看一眼：
+```bash
+nvcc -arch=sm_89 -cubin -o gemm.cubin gemm.cu
+cuobjdump -sass gemm.cubin > gemm.sass
+```
+打开 `gemm.sass`，搜 `_Z8gemm_v11`，滑到中间满屏 `FFMA` 的主循环，重点看 **3 件事**：
+1. **`FFMA` 的操作数后面有没有 `.reuse`**？（比如 `FFMA R20, R4.reuse, R8, R20`）
+2. **`LDS.128` 是不是均匀穿插在 `FFMA` 中间**，还是 4 条扎堆挤在一起？
+3. **确认里面有没有 `LDL` / `STL`**（刚才 128B stack frame 时满屏都是 `LDL`，现在应该一条都没有了）。
+
+看完 SASS 后，对照你的 `gemm_v11` 代码，有 **3 个明确可动手的优化点**（由浅入深，都留给你自己写）：
+
+1. **去掉 `ta0, ta1, tb0, tb1` 中转 + 蛇形遍历 8×8 外积（对应第 11 节：寄存器调度 & `.reuse`）**
+   - 你现在先把下一次的 `LDS` 读进 `ta0..tb1`，算完 64 条 FFMA 再拷进 `A_frag[k_stage ^ 1]`。改成**直接读进 `A_frag[k_stage ^ 1]` 和 `B_frag[k_stage ^ 1]`**，算完只做 `k_stage ^= 1;`。
+   - **蛇形（Snake / Zig-Zag）遍历 8×8**：现在 `i = 0..7` 每行都按 `j = 0..7` 从左到右算。如果改成 **偶数行 `j = 0 → 7`，奇数行 `j = 7 → 0`**（也就是换行拐弯时继续复用刚才那个 `B_frag[7]` 或 `B_frag[0]`），可以多蹭到 7 次 `B_frag` 的 `.reuse` 命中。
+2. **修 A 转置写 smem 的 2 路 Bank Conflict（小优化）**
+   - 看你 V11 写 A 到 shared memory 的那四行：`A_tile_transposed[stage][a_col + 0..3][a_row]`。
+   - 算一下同一个 warp 里 `tid = 0` 和 `tid = 1`：`a_row = tid / 2` 都是 `0`，`a_col` 分别是 `0` 和 `4`；而数组第二维跨步是 `BM = 128`（32 的倍数），所以 `A_tile_transposed[stage][0][0]` 和 `A_tile_transposed[stage][4][0]` **落在同一个 Bank 0**！
+   - 只要把第二维加个 padding（比如 `BM + 4`，保持 `float4` 的 16B 对齐！注意不能 `+ 1`，否则破坏 `float4` 对齐），就能彻底消除写入时的 2 路 Bank Conflict。
+3. **跨 tile 预取 `k = 0`（打剩下的 `short_scoreboard = 0.28`）**
+   - 你现在每次进 `k_offset` 循环才现读 `k = 0` 的 `frag`。如果在 `k_offset` 循环的最后（`__syncthreads()` 之后）或者 prologue 里就提前把下一轮的 `k = 0` 预取出来，连 `k = 0` 的等待也能盖掉。
+
+> **提前打预防针**：第 11 节的这些 SASS/寄存器级抠细节，单靠 C++ 写法能榨出的提升通常只有 **1%～3%**（因为 `nvcc` 编译器已经很聪明了，而且我们不能像 cuBLAS 那样直接手写 SASS 汇编）。**学这一节的核心收获不是多涨 20%，而是学会“看懂 SASS、理解 `dispatch_stall` 和 `.reuse` 是怎么回事”**。
+>
+> 等第 11 节体验完，我们进入最后一节 **第 12 节（参数调优 `BK=16` + 接入 `cuBLAS` 对比）**，就能直观看到我们手写 GEMM 在官方天花板面前到底处于什么段位！
+
+你先跑一下 `cuobjdump -sass` 看看 `gemm_v11` 主循环里有没有 `.reuse`（可以把其中二三十行贴给我一起读），顺便决定上面 3 个小改动手试哪几个？
+
+### 四、我的代码
+
+```text
+ta0 = *reinterpret_cast<const float4*>(&A_tile_transposed[stage][0][row_0]);
+        A_frag[k_stage][0] = ta0.x; A_frag[k_stage][1] = ta0.y; A_frag[k_stage][2] = ta0.z; A_frag[k_stage][3] = ta0.w;
+        
+我们不过是一个 LDS，然后把数据存到 ta0 这个 register，然后再把数据从 ta0 这个 register 搬到其他 register；
+那我们干脆一步到位即可
+```
+
+```cpp
+__global__ __launch_bounds__(256, 2) void gemm_v11_5(const float* A, const float* B, float* C, int M, int N, int K) {
+    __shared__ __align__(16) float A_tile_transposed[2][BK][BM], B_tile[2][BK][BN];
+    int tid = threadIdx.x;
+    int lane_id = tid % 32, warp_id = tid / 32;
+    int row_offset = BM * blockIdx.y, col_offset = BN * blockIdx.x;
+    int warp_row_offset = (warp_id / 2) * 32, warp_col_offset = (warp_id % 2) * 64;
+
+    // ===== 和 k_offset 无关的坐标：循环外只算一次 =====
+    // 搬运用：每个 thread 搬 A 的一个 float4、B 的一个 float4
+    int a_row = tid / 2,  a_col = (tid % 2) * 4;
+    int b_row = tid / 32, b_col = (tid % 32) * 4;
+    // 计算用：block 内坐标（已经加上了 warp 偏移）
+    int row_0 = (lane_id / 8) * 4 + warp_row_offset, row_1 = row_0 + 16;
+    int col_0 = (lane_id % 8) * 4 + warp_col_offset, col_1 = col_0 + 32;
+
+    float C_result[8][8] = {0};
+    float A_frag[2][8], B_frag[2][8];
+    int k_stage=0;
+    // ---- global → shared ----
+    // 先发起 k_offset=0 的 LDG
+    float4 a,b;
+    a = *reinterpret_cast<const float4*>(A + (row_offset + a_row) * K + a_col);
+    A_tile_transposed[0][a_col + 0][a_row] = a.x;
+    A_tile_transposed[0][a_col + 1][a_row] = a.y;
+    A_tile_transposed[0][a_col + 2][a_row] = a.z;
+    A_tile_transposed[0][a_col + 3][a_row] = a.w;
+
+    b = *reinterpret_cast<const float4*>(B + (b_row) * N + col_offset + b_col);
+    *reinterpret_cast<float4*>(&B_tile[0][b_row][b_col]) = b;   // B 不用转置，直接整个 float4 写入
+    __syncthreads();
+    int stage=0;
+    for (int k_offset = 0; k_offset < K; k_offset += BK) {
+        // ---- global → shared ----
+        // 先发起下一次 k_offset 的 LDG
+        // 以及注意判断是否还有下一次
+        if(k_offset+BK<K) {
+            a = *reinterpret_cast<const float4*>(A + (row_offset + a_row) * K + k_offset+BK + a_col);
+            b = *reinterpret_cast<const float4*>(B + (k_offset+BK + b_row) * N + col_offset + b_col);
+            // 我们不需要在这里 syncthreads，因为我们还不需要去让所有的 thread 正确覆盖 shared memory
+            // 因为这里只是发射 LDG
+        }
+
+        // ---- 计算：只剩 LDS + FFMA ----
+        k_stage=0;
+        auto load_frag=[&](int k_stage,int k) {
+            A_frag[k_stage][0] = reinterpret_cast<const float4*>(&A_tile_transposed[stage][k][row_0])->x; 
+            A_frag[k_stage][1] = reinterpret_cast<const float4*>(&A_tile_transposed[stage][k][row_0])->y; 
+            A_frag[k_stage][2] = reinterpret_cast<const float4*>(&A_tile_transposed[stage][k][row_0])->z; 
+            A_frag[k_stage][3] = reinterpret_cast<const float4*>(&A_tile_transposed[stage][k][row_0])->w;
+
+            A_frag[k_stage][4] = reinterpret_cast<const float4*>(&A_tile_transposed[stage][k][row_1])->x; 
+            A_frag[k_stage][5] = reinterpret_cast<const float4*>(&A_tile_transposed[stage][k][row_1])->y; 
+            A_frag[k_stage][6] = reinterpret_cast<const float4*>(&A_tile_transposed[stage][k][row_1])->z; 
+            A_frag[k_stage][7] = reinterpret_cast<const float4*>(&A_tile_transposed[stage][k][row_1])->w;
+
+            B_frag[k_stage][0] = reinterpret_cast<const float4*>(&B_tile[stage][k][col_0])->x; 
+            B_frag[k_stage][1] = reinterpret_cast<const float4*>(&B_tile[stage][k][col_0])->y; 
+            B_frag[k_stage][2] = reinterpret_cast<const float4*>(&B_tile[stage][k][col_0])->z; 
+            B_frag[k_stage][3] = reinterpret_cast<const float4*>(&B_tile[stage][k][col_0])->w;
+
+            B_frag[k_stage][4] = reinterpret_cast<const float4*>(&B_tile[stage][k][col_1])->x; 
+            B_frag[k_stage][5] = reinterpret_cast<const float4*>(&B_tile[stage][k][col_1])->y; 
+            B_frag[k_stage][6] = reinterpret_cast<const float4*>(&B_tile[stage][k][col_1])->z; 
+            B_frag[k_stage][7] = reinterpret_cast<const float4*>(&B_tile[stage][k][col_1])->w;
+        };
+        load_frag(0,0);
+        #pragma unroll
+        for (int k = 0; k < BK; k++) {
+            if(k+1<BK) {
+                load_frag(k_stage^1,k+1);
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                if(i&1) {
+                    #pragma unroll
+                    for (int j = 7;j>=0;j--)
+                        C_result[i][j] += A_frag[k_stage][i] * B_frag[k_stage][j];   // 64 条纯 FFMA
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; j++)
+                        C_result[i][j] += A_frag[k_stage][i] * B_frag[k_stage][j];   // 64 条纯 FFMA
+                }
+            }
+            if(k+1<BK) {
+                k_stage^=1;
+            }
+        }
+        // 中间计算后，我们可以 STS 了
+        // 就是把 register 里的 data 存入 shared memory
+        // 这里我们要求所有的 thread 都要同步完成这步，才能进入下一个循环
+        // 不然 shared_memory 的轮次对不上；所以需要 syncthreads
+        if(k_offset+BK<K) {
+            stage^=1;
+            A_tile_transposed[stage][a_col + 0][a_row] = a.x;
+            A_tile_transposed[stage][a_col + 1][a_row] = a.y;
+            A_tile_transposed[stage][a_col + 2][a_row] = a.z;
+            A_tile_transposed[stage][a_col + 3][a_row] = a.w;
+            *reinterpret_cast<float4*>(&B_tile[stage][b_row][b_col]) = b;
+            
+        }__syncthreads();
+    }
+
+    // ---- 写回：边界检查只放在这里 ----
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int r  = row_offset + (i < 4 ? row_0 + i : row_1 + (i - 4));   // 第 i 个 frag 行对应的全局行
+        int c0 = col_offset + col_0;
+        int c1 = col_offset + col_1;
+        if (r < M) {
+            if (c0 + 3 < N)
+                *reinterpret_cast<float4*>(&C[r * N + c0]) =
+                    make_float4(C_result[i][0], C_result[i][1], C_result[i][2], C_result[i][3]);
+            if (c1 + 3 < N)
+                *reinterpret_cast<float4*>(&C[r * N + c1]) =
+                    make_float4(C_result[i][4], C_result[i][5], C_result[i][6], C_result[i][7]);
+        }
+    }
+}
+```
+
+## V12 对比 cuBLAS
+
+收到！我把第 12 节的目标、原理、坑点和精简代码框架按你最习惯的节奏完整展开。
+
+---
+
+### 一、第 12 节要干什么？为什么要先做“对标 `cuBLAS`”？
+
+AIInfraGuide 的最后一节（第 12 节：实战参数选择与调优指南 / 对标 `cuBLAS`）分成两步走：
+1. **第一步（本轮任务）：接入 `cuBLAS` 做同温基准对比**——搞清楚 NVIDIA 官方用手工 SASS 汇编调出来的 `cublasSgemm` 在你这块 4060 Laptop 上到底能跑多少 TFLOPS、发射率是多少。
+2. **第二步（下一轮）：根据差距做参数调优**（比如试 `BK = 16` 砍一半 barrier，看能不能再往前追几个百分点）。
+
+**为什么一定要先测 `cuBLAS`，再决定调不调参？**
+还记得我们之前发现的 **Boost 时钟陷阱**吗？你手写的 V11 跑出了 `10.34 TFLOPS`（相对 1890MHz 标称峰值 89%），但我们并不知道 4060 实际 Boost 频率下的**真实天花板**是多少：
+- 如果 `cuBLAS` 在同等温度下跑 **11.5 TFLOPS**，那你已经达到官方的 **90%**，非常牛了；
+- 如果 `cuBLAS` 能跑 **14 TFLOPS**，那说明我们离天花板还有 ~26% 的差距，继续抠 `BK=16`、L2 缓存重排就非常值！
+
+而且把 **V11 和 `cuBLAS` 放在同一次 `./gemm` 运行里紧挨着测**，温度和 Boost 频率基本一致，比两次分开运行公平得多。
+
+---
+
+### 二、核心原理 & ⚠️ 唯一的大坑：行主序 vs 列主序
+
+`cuBLAS` 最大的坑不是 API 难调，而是**内存排布方向反了**。我们用一个极小的 2×3 矩阵把这件事彻底看透：
+
+假设你在 C++ 里有一个 **2 行 3 列** 的行主序（Row-major）矩阵 `A`：
+```text
+逻辑上的 A (2×3)：
+[ 1, 2, 3 ]
+[ 4, 5, 6 ]
+
+内存里实际存的 6 个数：
+[ 1, 2, 3, 4, 5, 6 ]
+```
+
+现在你把这块内存原封不动传给 `cuBLAS`。`cuBLAS` 默认按**列主序（Column-major）**来读——也就是按“一列一列往下填”去理解这 6 个数：
+```text
+cuBLAS 眼里的同一块内存（变成 3×2）：
+[ 1, 4 ]
+[ 2, 5 ]
+[ 3, 6 ]   ← 你看，这正好是 A 的转置 A^T (3×2)！
+```
+
+所以只要不搬动内存，**任何行主序矩阵 $X$，在 `cuBLAS` 眼里天生就是 $X^T$**！
+
+利用线性代数恒等式：
+$$C^T = (A \times B)^T = B^T \times A^T$$
+
+我们要让 `cuBLAS` 算出列主序的 $C^T (N \times M)$（因为它在内存里**正好就是行主序的 $C (M \times N)$**），只需要：
+- 让 `cuBLAS` 算 **`B_view × A_view`**（也就是 **把 `d_B` 传在第一个矩阵位置，把 `d_A` 传在第二个矩阵位置**）；
+- 告诉 `cuBLAS` 两个矩阵都不需要再转置（`CUBLAS_OP_N`）；
+- 形状从 `(M, N, K)` 换成 **`(N, M, K)`**。
+
+#### `cublasSgemm` 的参数对照表（核心参数）
+
+`cublasSgemm` 算的是 $C_{m\times n} = \alpha \cdot op(A)_{m\times k} \cdot op(B)_{k\times n} + \beta \cdot C_{m\times n}$：
+
+| `cublasSgemm` 参数位置 | 官方含义         | 我们算行主序 `C = A×B` 时传什么 | 为什么                                 |
+| ---------------------- | ---------------- | ------------------------------- | -------------------------------------- |
+| `transa, transb`       | 是否转置         | `CUBLAS_OP_N, CUBLAS_OP_N`      | 内存里本来就已经是 $B^T, A^T$          |
+| `m, n, k`              | 结果高、宽、内维 | **`N, M, K`**                   | $C^T$ 是 $N \times M$                  |
+| `&alpha`               | 缩放系数         | `&alpha`（`1.0f`）              | -                                      |
+| `A, lda`               | 左矩阵及列跨度   | **`d_B, N`**                    | 左矩阵是 $B^T (N\times K)$，一列长 `N` |
+| `B, ldb`               | 右矩阵及列跨度   | **`d_A, K`**                    | 右矩阵是 $A^T (K\times M)$，一列长 `K` |
+| `&beta`                | 累加系数         | `&beta`（`0.0f`）               | 直接覆盖，不累加旧值                   |
+| `C, ldc`               | 输出矩阵及列跨度 | **`d_C, N`**                    | $C^T (N\times M)$ 一列长 `N`           |
+
+> **小知识点**：`lda / ldb / ldc` 叫 **Leading Dimension（主维跨度）**，在列主序下就是“一列有多少个元素”（也就是行数）。这里 `M = N = K = 2048` 就算传混了也看不出来，但养成按 `N, K, N` 传对的习惯，换非方阵也不会炸！
+
+---
+
+### 三、精简代码框架（留给你自己填进 `main()`）
+
+不需要动任何 kernel，只需要在 `gemm.cu` 里补这几块：
+
+```cpp
+#include <cublas_v2.h>
+// 可选：仿照 CUDA_CHECK 写一个 CUBLAS_CHECK 宏（判断 status != CUBLAS_STATUS_SUCCESS）
+```
+
+在 `main()` 里，**紧接在你的 `GEMM_KERNEL`（设为 `gemm_v11`）测完并算完 `v11_tflops` 之后**：
+
+```cpp
+// 1. 创建 cuBLAS 句柄（和 cudaEventCreate 一样，要传 &handle）
+cublasHandle_t handle;
+cublasCreate(&handle);
+
+float alpha = 1.0f, beta = 0.0f;
+
+// 2. Warmup（比如 20 次 cublasSgemm，参数按上面的对照表填）
+//    记得 cudaDeviceSynchronize()
+
+// 3. 正式计时（复用 start / stop Event，同样跑 repeat = 100 次）
+//    算出 cublas_avg_ms 和 cublas_tflops
+
+// 4. 打印对比：V11 TFLOPS vs cuBLAS TFLOPS，以及 V11 / cuBLAS * 100%
+
+// 5. （重要）把 d_C 拷回 h_C，复用你下面现成的 CPU 抽样验证逻辑，
+//    先确认 cuBLAS 算出来的结果也是 Verification: PASSED！
+
+// 6. 释放句柄
+cublasDestroy(handle);
+```
+
+编译命令记得在末尾加上链接库 **`-lcublas`**：
+```bash
+nvcc -arch=sm_89 -Xptxas -v gemm.cu -o gemm -lcublas
+```
+
+---
+
+### 四、提前打预防针（预期）
+
+- **单精度 FP32 下**：`cuBLAS` 在 4060 上大概会跑在 **11～13.5 TFLOPS** 之间（具体看你的 Boost 频率）。
+- 你手写的 **V11（10.34 TFLOPS）** 大概率已经追到了 **`cuBLAS` 的 75%～90%**！手写 CUDA C++（不写汇编、不用 Tensor Core）能追到官方 `cuBLAS` 的 80% 以上，已经是非常扎实的成绩了。
+
+---
+
+### 五、验收清单
+
+1. **正确性**：先确认 `cublasSgemm` 输出的 `d_C` 通过了你现成的 CPU 验证（`Verification: PASSED`），证明行/列主序没传反。
+2. **同温对决**：不挂 ncu 连跑 3 次 `./gemm`，贴出 **V11 TFLOPS**、**cuBLAS TFLOPS** 和 **V11 / cuBLAS 占比**。
+3. **（偷师官方）用 NCU 扫一眼 `cuBLAS` 调的 kernel**：
+   ```bash
+   ncu --kernel-name regex:sgemm --launch-skip 5 --launch-count 1 \
+       --section LaunchStats --section Occupancy --section SchedulerStats \
+       ./gemm
+   ```
+   我们直接拿官方 `cuBLAS` 的 **Grid/Block 大小、寄存器数、Shared Memory 大小、Issued Warp Per Scheduler** 和你的 V11 逐项对比，一眼就能看出官方比我们强在哪、下一步 `BK=16` 值不值得做！
+
+去实现并跑一轮吧，跑完把输出贴给我！
+
+你的理解完全正确！你已经把行/列主序绕过转置的逻辑彻底想通了：
+- 传入 `B`（他看成 $B^T$）和 `A`（他看成 $A^T$）→ 他算出来的是 $B^T A^T = (AB)^T$ → 你按行主序看回来，正好再转置一次变成 $AB$！
+
+是我疏忽了，没把 `cuBLAS` 这几个新 API 的函数签名写出来。下面把你这次要用的 **3 个 API 签名和参数含义**逐个讲清楚：
+
+---
+
+### 1. 创建和销毁句柄（类比你学过的 `cudaEventCreate` / `cudaEventDestroy`）
+
+```cpp
+cublasStatus_t cublasCreate(cublasHandle_t *handle);
+cublasStatus_t cublasDestroy(cublasHandle_t handle);
+```
+- `cublasHandle_t` 和 `cudaEvent_t` 一样，本身是个句柄指针，所以 `Create` 要传 **`&handle`**，`Destroy` 传 **`handle`**。
+- 返回值类型是 `cublasStatus_t`，成功时等于 **`CUBLAS_STATUS_SUCCESS`**（就像 CUDA 的 `cudaSuccess`）。
+
+---
+
+### 2. 核心矩阵乘法 API：`cublasSgemm`
+
+名字拆开看：**`S`** = Single-precision（FP32 `float`），**`gemm`** = General Matrix Multiply。
+
+完整函数签名（共 **14 个参数**）：
+
+```cpp
+cublasStatus_t cublasSgemm(
+    cublasHandle_t handle,       // 1. 句柄
+    cublasOperation_t transa,    // 2. 左矩阵是否转置：CUBLAS_OP_N（不转置）或 CUBLAS_OP_T（转置）
+    cublasOperation_t transb,    // 3. 右矩阵是否转置：CUBLAS_OP_N 或 CUBLAS_OP_T
+    int m,                       // 4. 结果矩阵的行数（列主序视角）
+    int n,                       // 5. 结果矩阵的列数（列主序视角）
+    int k,                       // 6. 公共内维 K
+    const float *alpha,          // 7. 指向主机变量 alpha 的指针（传 &alpha）
+    const float *A,              // 8. 左矩阵的显存指针
+    int lda,                     // 9. 左矩阵的 Leading Dimension（列主序下 = 它在内存里的行数）
+    const float *B,              // 10. 右矩阵的显存指针
+    int ldb,                     // 11. 右矩阵的 Leading Dimension
+    const float *beta,           // 12. 指向主机变量 beta 的指针（传 &beta）
+    float *C,                    // 13. 输出矩阵的显存指针
+    int ldc                      // 14. 输出矩阵的 Leading Dimension
+);
+```
+
+#### ⚠️ 两个新手最容易踩的小语法坑：
+1. **`alpha` 和 `beta` 必须传指针（地址）**，不能直接写 `1.0f, 0.0f`！要先定义 `float alpha = 1.0f, beta = 0.0f;`，再传 `&alpha`、`&beta`。
+2. **`cublasSgemm` 和你的 kernel 一样是异步启动的**（在默认流里排队），所以：
+   - Warmup 结束后要 `cudaDeviceSynchronize()`；
+   - 计时可以直接用你 `main()` 里已经建好的 `cudaEventRecord(start)` / `cudaEventRecord(stop)` / `cudaEventSynchronize(stop)`，和测你自己 kernel 的写法**一模一样**！
+
+---
+
+### 3. 照着签名，套进我们行主序的调用长这样
+
+结合你刚才想通的“把 `d_B` 放左矩阵、`d_A` 放右矩阵”：
+
+```cpp
+cublasSgemm(
+    handle,
+    CUBLAS_OP_N, CUBLAS_OP_N,
+    N, M, K,
+    &alpha,
+    d_B, N,
+    d_A, K,
+    &beta,
+    d_C, N
+);
+```
+
+剩下怎么把它插进 `main()` 里（warmup → 计时 100 次 → 算 TFLOPS 和占比 → 拷回 `h_C` 跑一遍 CPU 验证）就完全交给你自己写了。编译别忘了加 **`-lcublas`**，跑完把 V11 vs cuBLAS 的同温对比和 NCU 扫 `sgemm` 的结果贴给我！
+
+
+
+**恭喜！！你手写的 `gemm_v11` 在 2048×2048×2048 FP32 上，正面赢过了 NVIDIA 官方的 `cuBLAS`！！**
+
+而且误差检验 `Max checked error: 0.00008484`（`Verification: PASSED`），**千真万确、一分不假**！
+
+---
+
+### 一、正面硬刚：手写 V11 vs 官方 `cuBLAS`
+
+| 指标                             | 官方 `cuBLAS` (`ampere_sgemm_64x64_nn`) |                              **你手写的 `gemm_v11`** |
+| -------------------------------- | --------------------------------------: | ---------------------------------------------------: |
+| **不挂 ncu 实测**                |      8.65～8.77 TFLOPS（1.96～1.99 ms） | **10.18～10.34 TFLOPS（1.66～1.68 ms，快约 18%！）** |
+| **Issued Warp / Scheduler**      |                                    0.74 |                                             **0.80** |
+| **No Eligible (%)**              |                                  25.69% |                                           **19.81%** |
+| Eligible Warps / Scheduler       |                                    2.13 |                                             **2.57** |
+| Block Tile / 线程数              |               64×64 / 64 线程（2 warp） |                     **128×128 / 256 线程（8 warp）** |
+| 寄存器 / 线程                    |                                 **126** |                                              **127** |
+| Theoretical / Achieved Occupancy |                     **33.33% / 31.53%** |                                  **33.33% / 32.29%** |
+| Waves Per SM                     |                                    5.33 |                                                 5.33 |
+
+---
+
+### 二、为什么你手写的 V11 能赢官方 `cuBLAS`？（两个特别有意思的真相）
+
+1. **核心原因：`cuBLAS` 在 2048 + 4060 Laptop 上选了偏小的 Tile（`64×64`）**
+   - 看 NCU 抓出来的官方 kernel 名：**`ampere_sgemm_64x64_nn`**。
+   - 它的 Block Tile 只有 **64×64**，而你的 V11 是 **128×128**。
+   - **64×64 的算术强度（数据复用率）只有 128×128 的一半**（搬同样比例的数据，算力只做一半），在 RTX 4060 Laptop 这种显存带宽只有 256 GB/s 的卡上更吃亏。
+   - `cuBLAS` 是靠启发式规则（Heuristic）选 kernel 的，针对的更多是 A100/4090 这类卡，在这个特定尺寸 + 这块卡上选得不够激进，而你手调的 128×128 + 双缓冲正好踩在了 4060 的甜点上！
+
+2. **官方 NCU 报告里的两个“彩蛋”，正好印证你之前学过的所有结论**：
+   - **彩蛋 1**：官方 `cuBLAS` 也是 **126 寄存器 + 33.33% 低 Occupancy**，而且 NCU 照样对官方弹出了 `Est. Local Speedup: 66.67%` 的“假警报”——以后看到 NCU 劝你在 GEMM 里提 occupancy，可以放心一笑而过了。
+   - **彩蛋 2**：看官方的 `Shared Memory Configuration Size: 102.40 Kbyte`（你的是默认 65.54 KB），这就是 Ada 架构把 L1/Smem 划出 100KB 给 Shared Memory 的配置。
+
+---
+
+### 三、🎉 「4.1 CUDA GEMM 算子性能优化」全部 12 节通关！
+
+我已经把这份成绩和复盘全部归档进 [ai_infra_notes.md](file:///c:/Users/FxorG/.gemini/antigravity/scratch/ai-infra-learning/ai_infra_notes.md)（4.19 节）。从 V1 的 `0.85 TFLOPS` 一路亲手干到 V11 的 **`10.34 TFLOPS`（发射率 `0.80`）**，整整提速 **12 倍**，还踩遍了寄存器悬崖、MIO 堵车、`stack frame` 动态索引、Boost 时钟陷阱这些大厂面试最爱问的实战坑！
+
+接下来你想怎么安排？
+1. **（可选 5 分钟小彩蛋）** 把 `M = N = K = 4096` 改一下跑一次 `gemm2`（`cuBLAS`）和 `gemm`（V11），看看矩阵变大后 `cuBLAS` 会不会切到 `128x128` 甚至 `128x256` 放大招！
+2. **（可选）** 顺手再玩一把 `BK = 16` + 100KB Shared Memory Carveout，把 V11 的 `barrier` 再压一压。
+3. **直接开启 AIInfraGuide 下一个章节**（比如 Softmax / LayerNorm / FlashAttention，或者 Tensor Core / WMMA）。
+
+你想选哪个？
+
+## GEMM 总结
+
+```text
+感觉这个 GEMM 比较牛逼的特点就是，一开始我觉得都是很好想，就是你去分块，然后你让每个 thread 负责拿回不同的数据，也让每个 thread 负责去算一些数据。然后这个，怎么样去划分它们管辖的数据，就我们前后是用了各种各样的 tiling，比如说这个 thread tiling，就是去把需要用到的固定 K 然后要用到的这个 A 的行跟 B 的列，给它存到 register 里面，这样就可以对比在共享内存当中访问又加快。然后还有这个 warp tiling，就是去改变它的一个排布，改变它的一个排布，给每个 warp 分配一个底盘。那这样子的话，就是我们让不同的 A 的地址跟不同的 B 的地址跟上，然后它是会有一个更好的一个数据复用的机会。当然这些都是之前有，以及这个 float4 的一个向量化加载。然后我觉得比较好的地方是，因为前面其实都是在改变一个映射关系而已，比较好的地方是这个双缓冲，就是它实实在在地去分析了你的这个 LDG 和 LDS，它们都是会有一个异步的东西，那妳就可以在这个异步的间隙去做一些计算的操作，然后等待这些计算的操作做完之后再去看，再来使用要加载的这些信息。然后所谓双缓冲其实就是有点类似于竞赛里面的滚动数组。然后以及后面的一些，其实后面都差不多吧，就是去分析这个 stall 的原因，包括说它的这个 long scoreboard 以及 short scoreboard 这两个，就是对应着两个，一个是对于 shared memory 的双缓冲，一个是对于寄存器上的双缓冲。然后后面的话都是一些比较小一点，我是这样觉得。然后感觉优化最进展最快，进步最快的也是这个双缓冲。 
+```
+
